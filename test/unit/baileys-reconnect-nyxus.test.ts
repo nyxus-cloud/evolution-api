@@ -173,6 +173,27 @@ describe('BaileysStartupService close handling', () => {
     expect(loggedOut(service)).toBe(false);
   });
 
+  it('reads connecting while a paired number waits to reconnect, closed once it stops', async () => {
+    const service = fakeService({ creds: pairedCreds, wuid: ownJid });
+
+    await close(service, 428);
+
+    expect(service.connectionStatus).toEqual({ state: 'connecting', statusReason: 428 });
+    expect(service.persistConnectionStatus).toHaveBeenLastCalledWith('close', expect.any(Number));
+
+    await close(service, 402);
+
+    expect(service.connectionStatus).toEqual({ state: 'close', statusReason: 402 });
+  });
+
+  it('reads close while an unpaired instance waits to reconnect', async () => {
+    const service = fakeService({ qrCodeCount: 1 });
+
+    await close(service, 515);
+
+    expect(service.connectionStatus).toEqual({ state: 'close', statusReason: 515 });
+  });
+
   it('still waits for the QR code on the first close of an unpaired instance', async () => {
     const service = fakeService({});
 

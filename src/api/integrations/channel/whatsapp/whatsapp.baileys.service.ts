@@ -701,6 +701,9 @@ export class BaileysStartupService extends ChannelStartupService {
           reconnectStopped: stopped,
         });
       } else if (delayMs !== false) {
+        if (isPaired) {
+          this.stateConnection = { state: 'connecting', statusReason: statusCode };
+        }
         this.reconnectAttempts++;
         clearTimeout(this.reconnectTimer);
         this.reconnectTimer = setTimeout(async () => {
