@@ -4,6 +4,7 @@ import {
   ArchiveChatDto,
   BlockUserDto,
   DeleteMessage,
+  FindLidPhonesDto,
   getBase64FromMediaMessageDto,
   LastMessage,
   MarkChatUnreadDto,
@@ -4698,6 +4699,26 @@ export class BaileysStartupService extends ChannelStartupService {
     }
 
     return onWhatsapp;
+  }
+
+  public async findLidPhones(data: FindLidPhonesDto) {
+    const lidMapping = this.client?.signalRepository?.lidMapping;
+    if (!lidMapping) {
+      throw new BadRequestException('The instance has no WhatsApp session yet. Connect it and try again.');
+    }
+
+    const pairs = (await lidMapping.getPNsForLIDs(data.lids)) ?? [];
+    const pnByLid = new Map(pairs.map(({ lid, pn }) => [lid, pn]));
+    const phones: Record<string, string | null> = {};
+    for (const lid of data.lids) {
+      const pn = pnByLid.get(lid);
+      phones[lid] = pn ? jidNormalizedUser(pn) : null;
+    }
+
+    const found = Object.values(phones).filter(Boolean).length;
+    this.logger.info(`findLidPhones: ${found} of ${data.lids.length} LIDs have a phone`);
+
+    return { phones };
   }
 
   public async markMessageAsRead(data: ReadMessageDto) {

@@ -1844,6 +1844,9 @@ export class BusinessStartupService extends ChannelStartupService {
   public async whatsappNumber() {
     throw new BadRequestException('Method not available on WhatsApp Business API');
   }
+  public async findLidPhones() {
+    throw new BadRequestException('Method not available on WhatsApp Business API');
+  }
   public async markMessageAsRead(data: ReadMessageDto) {
     try {
       if (!data?.readMessages || data.readMessages.length === 0) {
