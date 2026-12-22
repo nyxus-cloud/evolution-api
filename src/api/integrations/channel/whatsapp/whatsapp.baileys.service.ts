@@ -177,7 +177,14 @@ import sharp from 'sharp';
 import { PassThrough, Readable } from 'stream';
 import { v4 } from 'uuid';
 
-import { isLogoutStreamError, ReconnectCircuit, reconnectDelayMs } from './baileys-reconnect';
+import {
+  closeAction,
+  isLogoutStreamError,
+  isPairedSession,
+  ReconnectCircuit,
+  ReplacedStreak,
+  waitsForQrCode,
+} from './baileys-reconnect';
 import { BaileysMessageProcessor } from './baileysMessage.processor';
 import { shouldPersistConnectionStatus } from './helpers/connectionStatus.helper';
 import { buildInteractiveBizNode, buildListBizNode, toNativeFlowButton } from './helpers/interactiveMessage.helper';
@@ -307,6 +314,7 @@ export class BaileysStartupService extends ChannelStartupService {
   private _lastStream515At = 0;
   private reconnectAttempts = 0;
   private reconnectCircuit = new ReconnectCircuit(this.configService.get<Baileys>('BAILEYS').RECONNECT);
+  private replacedStreak = new ReplacedStreak(this.configService.get<Baileys>('BAILEYS').RECONNECT.STABLE_MS);
   private reconnectTimer: NodeJS.Timeout | undefined;
 
   // Cumulative history sync counters (reset on new sync or completion)
@@ -622,9 +630,9 @@ export class BaileysStartupService extends ChannelStartupService {
 
       const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
 
-      // FIX: Do not reconnect if it's the initial connection (waiting for QR code)
-      // This prevents infinite loop that blocks QR code generation
-      const isInitialConnection = !this.instance.wuid && (this.instance.qrcode?.count ?? 0) === 0;
+      const isPaired = isPairedSession(this.instance.authState?.state?.creds);
+      const isInitialConnection = waitsForQrCode(!!this.instance.wuid, this.instance.qrcode?.count ?? 0, isPaired);
+      const replacedInARow = this.replacedStreak.closed(statusCode);
 
       const recentStream515 = Date.now() - this._lastStream515At < BaileysStartupService.STREAM_515_RECONNECT_GRACE_MS;
 
@@ -642,19 +650,42 @@ export class BaileysStartupService extends ChannelStartupService {
         return;
       }
 
-      const isLoggedIn = !!this.instance.authState?.state?.creds?.me?.id;
-      const delayMs = reconnectDelayMs(statusCode, this.reconnectAttempts + 1, recentStream515, isLoggedIn);
+      const action = closeAction(statusCode, this.reconnectAttempts + 1, recentStream515, isPaired, replacedInARow);
+      const delayMs = action.type === 'reconnect' ? action.delayMs : false;
 
       this.logger.info({
         message: 'Connection closed, evaluating reconnection',
         statusCode,
-        shouldReconnect: delayMs !== false,
+        action: action.type,
+        paired: isPaired,
+        replacedInARow,
         delayMs,
         instanceName: this.instance.name,
       });
 
       const stopped = delayMs === false ? undefined : this.reconnectCircuit.allow(this.reconnectAttempts + 1);
-      if (stopped && stopped !== 'retry') {
+      if (action.type === 'stop') {
+        this.logger.warn({
+          message: 'Not reconnecting: connection closed, credentials kept',
+          statusCode,
+          replacedInARow,
+          instanceName: this.instance.name,
+        });
+        this.sendDataWebhook(Events.STATUS_INSTANCE, {
+          instance: this.instance.name,
+          status: 'closed',
+          disconnectionAt: new Date(),
+          disconnectionReasonCode: statusCode,
+          disconnectionObject: JSON.stringify(lastDisconnect),
+        });
+        await this.persistConnectionStatus('close', eventOrder, {
+          disconnectionAt: new Date(),
+          disconnectionReasonCode: statusCode,
+          disconnectionObject: JSON.stringify(lastDisconnect),
+        });
+        if (eventOrder !== this.connectionEventOrder) return;
+        this.sendDataWebhook(Events.CONNECTION_UPDATE, { instance: this.instance.name, ...this.stateConnection });
+      } else if (stopped && stopped !== 'retry') {
         this.logger.warn({
           message: 'Not reconnecting: automatic reconnect limit reached',
           reason: stopped,
@@ -714,6 +745,7 @@ export class BaileysStartupService extends ChannelStartupService {
     if (connection === 'open') {
       this.reconnectAttempts = 0;
       this.reconnectCircuit.opened();
+      this.replacedStreak.opened();
       if (!this.client?.user?.id) {
         this.logger.warn('connectionUpdate: connection open but client.user is undefined, skipping');
         return;

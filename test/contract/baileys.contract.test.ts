@@ -409,6 +409,7 @@ describe('BaileysStartupService contract', () => {
 
     const pair = () => {
       service.instance.authState.state.creds.me = { id: socket.user.id };
+      service.instance.authState.state.creds.account = { details: new Uint8Array([1]) };
     };
 
     it('reconnects a paired session after a dropped connection (408), backing off on the next attempt', async () => {
@@ -525,13 +526,21 @@ describe('BaileysStartupService contract', () => {
       expect(reconnect).not.toHaveBeenCalled();
     });
 
-    it('does not reconnect when another client replaced the session (440)', async () => {
+    it('reconnects when another client replaced the session (440), then stays closed keeping the session', async () => {
+      pair();
+      const logout = vi.spyOn(service.eventEmitter, 'emit');
       const reconnect = vi.spyOn(service, 'connectToWhatsapp').mockResolvedValue(socket);
 
+      for (let replaced = 1; replaced <= 4; replaced++) {
+        await close(440);
+        vi.advanceTimersByTime(60_000);
+        expect(reconnect).toHaveBeenCalledTimes(replaced);
+      }
       await close(440);
       vi.advanceTimersByTime(60_000);
 
-      expect(reconnect).not.toHaveBeenCalled();
+      expect(reconnect).toHaveBeenCalledTimes(4);
+      expect(logout).not.toHaveBeenCalledWith('logout.instance', expect.anything(), expect.anything());
       expect(emitMock).toHaveBeenCalledWith(
         expect.objectContaining({
           event: 'status.instance',
