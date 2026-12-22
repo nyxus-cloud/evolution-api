@@ -12,6 +12,7 @@ Branch `nyxus/2.4.0-rc2` is the `2.4.0-rc2` tag plus:
 | `feat(chat): keep history LID-phone pairs and look them up` | Baileys rc.9 drops the LID ↔ phone pairs of the history sync, so chats with non-contacts stay LID-only. See below | Baileys PRs #2268, #2282, #2316 (in `7.0.0-rc10`) |
 | `fix(whatsapp): keep a history batch when some messages cannot be stored` and `fix(whatsapp): one bad row no longer drops other messages, chats or contacts` | One `messageHistoryNotice` (no `messageType`) made `createMany` reject and lose a whole history batch. See below | none yet |
 | `fix(whatsapp): reconnect a paired number on 408 and transient closes with backoff` and `fix(whatsapp): a replaced socket no longer starts another reconnect` | A 408 under load logged out paired numbers and removed their session; a 440 reconnected every ~3.5 s for hours. See below | none yet |
+| `fix(whatsapp): ack incoming status stanzas` | Baileys rc.9 never acks `<status>` stanzas, so WhatsApp held back messages and ended the stream every ~50 min. See below | `release/2.3.8` (2f06ff24, 821d511b); native in Baileys 7.2.0 |
 
 ## LID ↔ phone pairs (`2.4.0-rc2-nyxus.2`)
 
@@ -46,6 +47,12 @@ Paired means pair-success wrote `creds.me` and `creds.account` (`isPaired`); a p
 - A new socket ends the previous one, and updates from a replaced socket are ignored, so two sockets on the same credentials cannot replace each other forever.
 - One line per decision, no content: `Reconnect decision: instance=<name> code=<code> paired=<bool> action=<reconnect|stop|logout|wait|ignore> attempt=<n> [replaced=<n>] [nextDelayMs=<ms>]`.
 - `npx tsx --test test/reconnectPolicy.test.ts`.
+
+## Status ack (`2.4.0-rc2-nyxus.5`)
+
+- WhatsApp sends contacts' Status updates as top-level `<status>` stanzas and expects an ack. Unacked, it holds back the offline backlog and live messages, and about 50 minutes later ends the stream with `stream:error` (`ack class=status`, Baileys code 500).
+- `patches/baileys+7.0.0-rc.9+003+status-ack.patch` is the `messages-recv.js` part of upstream 2.3.8's patch: `handleStatus` acks the stanza online (`CB:status`) and in the offline node queue, and a failed ack is logged instead of stopping the offline queue.
+- Drop the patch when Baileys is bumped to 7.2.0 or later.
 
 The upstream workflows are removed on this branch. `nyxus-image.yml` builds `ghcr.io/nyxus-cloud/evolution-api` when a tag like `2.4.0-rc2-nyxus.1` is pushed. The `version` in `package.json` (shown by `GET /`) carries the same `-nyxus.<n>` suffix.
 
