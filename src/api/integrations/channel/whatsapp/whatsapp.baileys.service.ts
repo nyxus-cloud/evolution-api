@@ -5965,6 +5965,8 @@ export class BaileysStartupService extends ChannelStartupService {
     const keyAny = message.key as any;
 
     const content = unwrapEphemeral(message.message);
+    const contentType = getContentType(content);
+    const contentNode = contentType ? (content?.[contentType] as any) : undefined;
 
     const messageRaw: any = {
       key: {
@@ -5978,14 +5980,16 @@ export class BaileysStartupService extends ChannelStartupService {
           ? 'Você'
           : message?.participant || (message.key?.participant ? message.key.participant.split('@')[0] : null)),
       message: this.deserializeMessageBuffers({ ...content }),
-      messageType: getContentType(content),
+      messageType: contentType,
       messageTimestamp: Long.isLong(message.messageTimestamp)
         ? message.messageTimestamp.toNumber()
         : (message.messageTimestamp as number),
       source: getDevice(keyAny.id),
       instanceId: this.instanceId,
       status: status[message.status],
-      contextInfo: this.deserializeMessageBuffers(content?.messageContextInfo ?? message.message?.messageContextInfo),
+      contextInfo: this.deserializeMessageBuffers(
+        contentNode?.contextInfo ?? content?.messageContextInfo ?? message.message?.messageContextInfo,
+      ),
     };
 
     if (!messageRaw.status && message.key.fromMe === false) {
