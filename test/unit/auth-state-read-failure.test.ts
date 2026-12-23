@@ -21,7 +21,7 @@ vi.mock('@api/server.module', () => ({ prismaRepository: { session } }));
 
 import { AuthStateProvider } from '@utils/use-multi-file-auth-state-provider-files';
 import { AuthStateReadError } from '@utils/auth-state-read-error';
-import useMultiFileAuthStatePrisma from '@utils/use-multi-file-auth-state-prisma';
+import useMultiFileAuthStatePrisma, { saveKey } from '@utils/use-multi-file-auth-state-prisma';
 import { useMultiFileAuthStateRedisDb } from '@utils/use-multi-file-auth-state-redis-db';
 import { CacheService } from '@api/services/cache.service';
 
@@ -92,6 +92,66 @@ describe('Prisma auth state', () => {
     expect(session.upsert).toHaveBeenCalledWith(
       expect.objectContaining({ where: { sessionId: 'save' }, update: { creds: expect.any(String) } }),
     );
+  });
+});
+
+describe('Prisma creds writes', () => {
+  const deferred = () => {
+    let resolve!: () => void;
+    let reject!: (error: Error) => void;
+    const promise = new Promise<void>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+  const writtenCreds = () => session.upsert.mock.calls.map(([args]: any[]) => JSON.parse(args.update.creds));
+
+  it('commits the writes of one session in the order they were made', async () => {
+    const first = deferred();
+    const committed: string[] = [];
+    session.upsert.mockImplementationOnce(async (args: any) => {
+      await first.promise;
+      committed.push(JSON.parse(args.update.creds));
+    });
+    session.upsert.mockImplementationOnce(async (args: any) => {
+      committed.push(JSON.parse(args.update.creds));
+    });
+
+    const older = saveKey('ordered', 'older');
+    const newer = saveKey('ordered', 'newer');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(session.upsert).toHaveBeenCalledTimes(1);
+
+    first.resolve();
+    await Promise.all([older, newer]);
+
+    expect(committed).toEqual(['older', 'newer']);
+    expect(writtenCreds()).toEqual(['older', 'newer']);
+  });
+
+  it('goes on with the next write after one fails, without throwing', async () => {
+    session.upsert.mockRejectedValueOnce(new Error('Connection terminated unexpectedly'));
+
+    const failed = saveKey('after-failure', 'lost');
+    const next = saveKey('after-failure', 'kept');
+
+    await expect(failed).resolves.toBeNull();
+    await next;
+    expect(writtenCreds()).toEqual(['lost', 'kept']);
+  });
+
+  it('does not make one session wait for another', async () => {
+    const first = deferred();
+    session.upsert.mockImplementationOnce(async () => first.promise);
+
+    const slow = saveKey('slow', 'a');
+    await saveKey('fast', 'b');
+
+    expect(session.upsert).toHaveBeenCalledTimes(2);
+    first.resolve();
+    await slow;
   });
 });
 

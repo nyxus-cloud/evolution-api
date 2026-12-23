@@ -27,7 +27,20 @@ export async function keyExists(sessionId: string): Promise<any> {
   }
 }
 
-export async function saveKey(sessionId: string, keyJson: any): Promise<any> {
+const pendingCredsWrites = new Map<string, Promise<unknown>>();
+
+/** Writes the creds of a session after its earlier writes, so an older snapshot never lands after a newer one. */
+export function saveKey(sessionId: string, keyJson: any): Promise<any> {
+  const write = (pendingCredsWrites.get(sessionId) ?? Promise.resolve()).then(() => upsertCreds(sessionId, keyJson));
+  pendingCredsWrites.set(sessionId, write);
+  void write.then(() => {
+    if (pendingCredsWrites.get(sessionId) === write) pendingCredsWrites.delete(sessionId);
+  });
+
+  return write;
+}
+
+async function upsertCreds(sessionId: string, keyJson: any): Promise<any> {
   const creds = JSON.stringify(keyJson);
   try {
     return await prismaRepository.session.upsert({
