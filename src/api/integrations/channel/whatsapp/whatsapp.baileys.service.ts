@@ -4061,6 +4061,7 @@ export class BaileysStartupService extends ChannelStartupService {
         ffmpeg.setFfmpegPath(ffmpegPath.path);
 
         let command = ffmpeg(inputAudioStream);
+        command.on('error', (error) => reject(error));
 
         if (isLpcm) {
           this.logger.verbose('Detected LPCM input – applying raw PCM settings');
