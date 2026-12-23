@@ -83,6 +83,27 @@ describe('BaileysStartupService.prepareMessage contextInfo', () => {
     expect(raw.contextInfo).toEqual({ deviceListMetadataVersion: 2 });
   });
 
+  it('keeps the messageContextInfo that sits beside the ephemeralMessage envelope', () => {
+    const raw = prepare({
+      ephemeralMessage: { message: { conversation: 'vanishing' } },
+      messageContextInfo: { messageSecret: new Uint8Array([7, 7, 7]) },
+    });
+
+    expect(raw.message.conversation).toBe('vanishing');
+    expect(raw.message.messageContextInfo).toEqual({ messageSecret: new Uint8Array([7, 7, 7]) });
+  });
+
+  it('prefers the messageContextInfo inside the ephemeral message', () => {
+    const raw = prepare({
+      ephemeralMessage: {
+        message: { conversation: 'vanishing', messageContextInfo: { messageSecret: new Uint8Array([1]) } },
+      },
+      messageContextInfo: { messageSecret: new Uint8Array([2]) },
+    });
+
+    expect(raw.message.messageContextInfo).toEqual({ messageSecret: new Uint8Array([1]) });
+  });
+
   it('does not change the received message', () => {
     const message = { extendedTextMessage: { text: 'reply', contextInfo: replyContext } };
 
