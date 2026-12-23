@@ -191,6 +191,7 @@ import {
 import { BaileysMessageProcessor } from './baileysMessage.processor';
 import { shouldPersistConnectionStatus } from './helpers/connectionStatus.helper';
 import { buildInteractiveBizNode, buildListBizNode, toNativeFlowButton } from './helpers/interactiveMessage.helper';
+import { quoteInChat } from './helpers/quoteInChat.helper';
 import { shouldHandleSocketClose, SocketRestartError } from './helpers/socketRestart.helper';
 import { useVoiceCallsBaileys } from './voiceCalls/useVoiceCallsBaileys';
 
@@ -3168,7 +3169,7 @@ export class BaileysStartupService extends ChannelStartupService {
         const msg = m?.message ? m : ((await this.getMessage(m.key, true)) as WAMessage);
 
         if (msg) {
-          quoted = msg;
+          quoted = quoteInChat(msg, sender);
         }
       }
 

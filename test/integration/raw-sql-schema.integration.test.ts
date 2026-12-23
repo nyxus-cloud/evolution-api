@@ -17,6 +17,9 @@ const uri = (() => {
   return url.toString();
 })();
 const contact = ['5511', '900000001'].join('') + '@s.whatsapp.net';
+const contactLid = '100000000000001@lid';
+const group = '120363000000000001@g.us';
+const memberLid = '100000000000002@lid';
 const config = {
   get: (key: string) =>
     key === 'DATABASE'
@@ -47,6 +50,22 @@ beforeAll(async () => {
       messageTimestamp: Math.floor(Date.now() / 1000),
       source: 'android',
     },
+  });
+
+  const stored = (id: string, key: Record<string, unknown>, participant?: string) => ({
+    instanceId: instance.id,
+    key: { id, fromMe: false, ...key },
+    participant,
+    message: { conversation: `quoted ${id}` },
+    messageType: 'conversation',
+    messageTimestamp: Math.floor(Date.now() / 1000),
+    source: 'android' as const,
+  });
+  await prisma.message.createMany({
+    data: [
+      stored('LIDQUOTE1', { remoteJid: contactLid, remoteJidAlt: contact, addressingMode: 'lid', participant: '' }, ''),
+      stored('GROUPQUOTE1', { remoteJid: group, participant: memberLid, addressingMode: 'lid' }),
+    ],
   });
 
   service = Object.create(BaileysStartupService.prototype);
@@ -97,6 +116,57 @@ describe(`raw SQL with ?schema=${SCHEMA}`, () => {
     expect(reply.message?.extendedTextMessage?.contextInfo).toMatchObject({
       stanzaId: 'RAWQUOTE1',
       quotedMessage: { conversation: 'the quoted message' },
+    });
+  });
+
+  describe('quote chat', () => {
+    async function replyContext(destination: string, quotedId: string) {
+      let quoted: any;
+      service.whatsappNumber = vi.fn(async () => [{ exists: true, jid: destination }]);
+      service.findGroup = vi.fn(async () => ({ id: group, participants: [] }));
+      service.sendMessage = vi.fn(async (...args: any[]) => {
+        quoted = args[4];
+        throw new Error('stop before sending');
+      });
+
+      await expect(
+        service.sendMessageWithTyping(
+          destination,
+          { conversation: 'reply' },
+          { quoted: { key: { id: quotedId } }, linkPreview: false },
+        ),
+      ).rejects.toBeDefined();
+
+      const reply = await generateWAMessage(destination, { text: 'reply' }, {
+        quoted,
+        userJid: service.instance.wuid,
+        upload: async () => ({ mediaUrl: '', directPath: '' }),
+      } as any);
+      return reply.message?.extendedTextMessage?.contextInfo;
+    }
+
+    it("quotes a LID contact's message in the phone-number chat it is sent to", async () => {
+      const contextInfo = await replyContext(contact, 'LIDQUOTE1');
+
+      expect(contextInfo?.stanzaId).toBe('LIDQUOTE1');
+      expect(contextInfo?.participant).toBe(contactLid);
+      expect(contextInfo?.remoteJid).toBeUndefined();
+    });
+
+    it('keeps the group of a group message quoted in a private reply', async () => {
+      const contextInfo = await replyContext(contact, 'GROUPQUOTE1');
+
+      expect(contextInfo?.stanzaId).toBe('GROUPQUOTE1');
+      expect(contextInfo?.participant).toBe(memberLid);
+      expect(contextInfo?.remoteJid).toBe(group);
+    });
+
+    it('quotes a group message in its group without a chat', async () => {
+      const contextInfo = await replyContext(group, 'GROUPQUOTE1');
+
+      expect(contextInfo?.stanzaId).toBe('GROUPQUOTE1');
+      expect(contextInfo?.participant).toBe(memberLid);
+      expect(contextInfo?.remoteJid).toBeUndefined();
     });
   });
 });
