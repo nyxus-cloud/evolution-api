@@ -179,7 +179,7 @@ describe('BaileysStartupService close handling', () => {
     await close(service, 428);
 
     expect(service.connectionStatus).toEqual({ state: 'connecting', statusReason: 428 });
-    expect(service.persistConnectionStatus).toHaveBeenLastCalledWith('close', expect.any(Number));
+    expect(service.persistConnectionStatus).toHaveBeenLastCalledWith('connecting', expect.any(Number));
 
     await close(service, 402);
 
@@ -241,6 +241,56 @@ describe('BaileysStartupService close handling', () => {
     expect(service.sendDataWebhook).toHaveBeenCalledWith(
       Events.STATUS_INSTANCE,
       expect.objectContaining({ status: 'closed', disconnectionReasonCode: 402 }),
+    );
+  });
+
+  it('stores connecting while a paired number waits to reconnect, so a restart reconnects it', async () => {
+    const service = fakeService({ creds: pairedCreds, wuid: ownJid });
+
+    await close(service, 428);
+
+    expect(service.persistConnectionStatus).toHaveBeenLastCalledWith('connecting', expect.any(Number));
+  });
+
+  it('stores close while an unpaired instance waits to reconnect', async () => {
+    const service = fakeService({ qrCodeCount: 1 });
+
+    await close(service, 515);
+
+    expect(service.persistConnectionStatus).toHaveBeenLastCalledWith('close', expect.any(Number));
+  });
+
+  it('retries a scheduled reconnect that fails to start, with backoff, still reading connecting', async () => {
+    const service = fakeService({ creds: pairedCreds, wuid: ownJid });
+    service.connectToWhatsapp.mockRejectedValueOnce(new Error('auth state unavailable'));
+
+    await close(service, 428);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(service.connectToWhatsapp).toHaveBeenCalledTimes(1);
+    expect(service.connectionStatus.state).toBe('connecting');
+    expect(service.waitingToReconnect).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(5_999);
+    expect(service.connectToWhatsapp).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(service.connectToWhatsapp).toHaveBeenCalledTimes(2);
+    expect(service.waitingToReconnect).toBe(false);
+  });
+
+  it('falls back to close and says so when a scheduled reconnect is dropped', async () => {
+    const service = fakeService({ creds: pairedCreds, wuid: ownJid });
+
+    await close(service, 428);
+    service.connectionEventOrder++;
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(service.connectToWhatsapp).not.toHaveBeenCalled();
+    expect(service.connectionStatus.state).toBe('close');
+    expect(service.waitingToReconnect).toBe(false);
+    expect(service.persistConnectionStatus).toHaveBeenLastCalledWith('close', expect.any(Number));
+    expect(service.sendDataWebhook).toHaveBeenLastCalledWith(
+      Events.CONNECTION_UPDATE,
+      expect.objectContaining({ state: 'close' }),
     );
   });
 

@@ -448,7 +448,7 @@ describe('BaileysStartupService contract', () => {
       expect(reconnect).toHaveBeenCalledTimes(1);
     });
 
-    it('stores the instance as closed while it waits to reconnect', async () => {
+    it('stores a paired instance as connecting while it waits to reconnect, so a restart brings it back', async () => {
       pair();
       vi.spyOn(service, 'connectToWhatsapp').mockResolvedValue(socket);
       prismaRef.current.instance.update.mockClear();
@@ -456,7 +456,7 @@ describe('BaileysStartupService contract', () => {
       await close(408);
       await vi.waitFor(() =>
         expect(prismaRef.current.instance.update).toHaveBeenCalledWith(
-          expect.objectContaining({ data: expect.objectContaining({ connectionStatus: 'close' }) }),
+          expect.objectContaining({ data: expect.objectContaining({ connectionStatus: 'connecting' }) }),
         ),
       );
     });

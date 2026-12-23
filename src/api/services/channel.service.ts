@@ -23,6 +23,10 @@ import { v4 } from 'uuid';
 import { CacheService } from './cache.service';
 
 export class ChannelStartupService {
+  public get waitingToReconnect(): boolean {
+    return false;
+  }
+
   constructor(
     public readonly configService: ConfigService,
     public readonly eventEmitter: EventEmitter2,

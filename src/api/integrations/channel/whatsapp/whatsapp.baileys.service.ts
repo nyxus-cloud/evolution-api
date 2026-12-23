@@ -178,6 +178,7 @@ import { PassThrough, Readable } from 'stream';
 import { v4 } from 'uuid';
 
 import {
+  backoffMs,
   closeAction,
   isLogoutStreamError,
   isPairedSession,
@@ -316,6 +317,7 @@ export class BaileysStartupService extends ChannelStartupService {
   private reconnectCircuit = new ReconnectCircuit(this.configService.get<Baileys>('BAILEYS').RECONNECT);
   private replacedStreak = new ReplacedStreak(this.configService.get<Baileys>('BAILEYS').RECONNECT.STABLE_MS);
   private reconnectTimer: NodeJS.Timeout | undefined;
+  private reconnectWaiting = false;
 
   // Cumulative history sync counters (reset on new sync or completion)
   private historySyncMessageCount = 0;
@@ -705,13 +707,8 @@ export class BaileysStartupService extends ChannelStartupService {
           this.stateConnection = { state: 'connecting', statusReason: statusCode };
         }
         this.reconnectAttempts++;
-        clearTimeout(this.reconnectTimer);
-        this.reconnectTimer = setTimeout(async () => {
-          this.reconnectTimer = undefined;
-          if (this.isDeleting || this.endSession || eventOrder !== this.connectionEventOrder) return;
-          await this.connectToWhatsapp(this.phoneNumber);
-        }, delayMs);
-        await this.persistConnectionStatus('close', eventOrder);
+        this.scheduleReconnect(delayMs, eventOrder);
+        await this.persistConnectionStatus(isPaired ? 'connecting' : 'close', eventOrder);
       } else {
         this.logger.info(`Skipping reconnection for status code ${statusCode}`);
         this.sendDataWebhook(Events.STATUS_INSTANCE, {
@@ -1048,9 +1045,59 @@ export class BaileysStartupService extends ChannelStartupService {
     return this.client;
   }
 
+  public get waitingToReconnect(): boolean {
+    return this.reconnectWaiting === true;
+  }
+
+  private scheduleReconnect(delayMs: number, eventOrder: number) {
+    this.reconnectWaiting = true;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = setTimeout(() => void this.runScheduledReconnect(eventOrder), delayMs);
+  }
+
+  private async runScheduledReconnect(eventOrder: number) {
+    this.reconnectTimer = undefined;
+    if (this.isDeleting || this.endSession) return;
+    if (eventOrder !== this.connectionEventOrder) {
+      await this.stopWaitingToReconnect();
+      return;
+    }
+
+    this.reconnectWaiting = false;
+    try {
+      await this.connectToWhatsapp(this.phoneNumber);
+    } catch (error) {
+      this.retryFailedConnect(error);
+    }
+  }
+
+  private retryFailedConnect(error: unknown) {
+    if (this.isDeleting || this.endSession || this.reconnectTimer) return;
+    this.reconnectAttempts++;
+    const delayMs = backoffMs(this.reconnectAttempts);
+    this.logger.warn({
+      message: 'Connect failed, retrying',
+      error: (error as Error)?.message ?? String(error),
+      delayMs,
+      instanceName: this.instance.name,
+    });
+    this.scheduleReconnect(delayMs, this.connectionEventOrder);
+  }
+
+  private async stopWaitingToReconnect() {
+    if (!this.reconnectWaiting) return;
+    this.reconnectWaiting = false;
+    if (this.stateConnection.state !== 'connecting') return;
+
+    this.stateConnection = { state: 'close', statusReason: this.stateConnection.statusReason };
+    await this.persistConnectionStatus('close', this.connectionEventOrder);
+    this.sendDataWebhook(Events.CONNECTION_UPDATE, { instance: this.instance.name, ...this.stateConnection });
+  }
+
   public async connectToWhatsapp(number?: string): Promise<WASocket> {
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;
+    this.reconnectWaiting = false;
     try {
       this.loadChatwoot();
       this.loadSettings();

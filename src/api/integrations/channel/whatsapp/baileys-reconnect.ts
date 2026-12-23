@@ -35,7 +35,8 @@ export function reconnectDelayMs(
   return backoffMs(attempt);
 }
 
-function backoffMs(attempt: number): number {
+/** Delay before reconnect attempt `attempt` (from 1): 3 s doubling up to one minute. */
+export function backoffMs(attempt: number): number {
   return Math.min(FIRST_DELAY_MS * 2 ** Math.max(attempt - 1, 0), MAX_DELAY_MS);
 }
 

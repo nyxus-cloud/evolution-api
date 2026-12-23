@@ -325,11 +325,11 @@ export class InstanceController {
         return await this.connectionState({ instanceName });
       }
 
-      if (state == 'connecting') {
+      if (state == 'connecting' && !instance.waitingToReconnect) {
         return instance.qrCode;
       }
 
-      if (state == 'close') {
+      if (state == 'close' || state == 'connecting') {
         await instance.connectToWhatsapp(number);
 
         await delay(2000);
