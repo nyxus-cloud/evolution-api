@@ -51,8 +51,8 @@ describe('database schema', () => {
       await db.query('SET LOCAL enable_seqscan = off');
       await db.query('SET LOCAL plan_cache_mode = force_custom_plan');
       await db.query(
-        `PREPARE key_path(text, text, jsonb) AS SELECT "id" FROM "public"."Message"
-         WHERE ("public"."Message"."instanceId" = $1 AND ("public"."Message"."key"#>ARRAY[$2]::text[])::jsonb::jsonb = $3)`,
+        `PREPARE key_path(text, text, jsonb) AS SELECT "id" FROM "Message"
+         WHERE ("Message"."instanceId" = $1 AND ("Message"."key"#>ARRAY[$2]::text[])::jsonb::jsonb = $3)`,
       );
       const plan = (await db.query(`EXPLAIN EXECUTE key_path('instance-id', 'id', '"ABC"')`)).rows
         .map((row) => row['QUERY PLAN'])
