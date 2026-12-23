@@ -10,6 +10,11 @@ Branch `nyxus/2.4.0` is upstream `main` at `43079e42` (2.4.0: `2.4.0-rc3` plus t
 | `feat(chat): look up the phones of LIDs in the local store` | `POST /chat/findLidPhones/{instance}`, used by Conecto to resolve LID-only contacts. 2.4.0's `fetchLid` goes the other way, one phone at a time. See below | none |
 | `fix(whatsapp): keep a history batch when some messages cannot be stored` | One `messageHistoryNotice` (no `messageType`) or one row Postgres rejects made `createMany` lose a whole history batch, and one bad row aborted the rest of a `messages.upsert`. See below | none |
 | `fix(whatsapp): keep the session on 440 and 402 and reconnect paired numbers after a restart` and `fix(whatsapp): a paired number waiting to reconnect reads connecting` | 2.4.0 logs out (removes the session, new QR code needed) on 440 and 402, leaves a paired number closed when its first connection after a restart fails, and reports a reconnecting number as `close`. See below | none |
+| `fix(whatsapp): store connecting while a paired number waits to reconnect` | A restart during an outage left a reconnecting number stored as `close`, so boot never connected it again; a reconnect that failed to start left it waiting forever. See below | none |
+| `fix(auth): fail the connection when stored credentials cannot be read` | 2.4.0 turns a failed read of the creds (Postgres, Redis or the file provider) into fresh creds that later overwrite the real session, so a database blip during a reconnect logs the number out. See below | none |
+| `fix(whatsapp): stop the history fallback on database errors and insert in chunks` | Part of the history batch fix above | none |
+| `fix(whatsapp): keep the messageContextInfo beside a disappearing message` | Unwrapping `ephemeralMessage` dropped the outer `messageContextInfo` (`messageSecret`, needed to decrypt poll votes and edits) | none |
+| `fix(docker): stop printing the database URL` | `deploy_database.sh` and `generate_database.sh` echoed `DATABASE_URL`, password included, into the container log | none |
 | `ci: build the Nyxus image on nyxus tags` | Upstream workflows removed; `nyxus-image.yml` builds the image | n/a |
 
 ## Dropped from `2.4.0-rc2-nyxus.5` because 2.4.0 covers it
@@ -31,7 +36,8 @@ Branch `nyxus/2.4.0` is upstream `main` at `43079e42` (2.4.0: `2.4.0-rc3` plus t
 ## History batches and `messages.upsert`
 
 - Messages whose type `getContentType` cannot tell (`messageHistoryNotice`, `messageHistoryBundle`, `callLogMesssage`, `messageContextInfo`/`senderKeyDistributionMessage` only) or that miss another required `Message` column are not stored. History logs one line per batch: `History sync: skipped N of M messages that cannot be stored: {"messageType missing [messageContextInfo+messageHistoryNotice]": N}`.
-- A failed bulk insert (history messages and chats, `chats.upsert`, `contacts.upsert`, `contacts.update`) is retried in chunks of 500 and then row by row; only the failing rows are lost, logged as `... N of M ... not saved: {"<error class> <code> (<field>)": N}`, never content. Connection, pool and schema errors (`P1xxx`, `P2021`, `P2022`, `P2024`, `P2028`, `P2034`, `P2037`) are rethrown as before.
+- Bulk inserts (history messages and chats, `chats.upsert`, `contacts.upsert`, `contacts.update`) always go in chunks of 500 rows, each a single statement (well under Postgres's 32,767 bind values, so Prisma never splits it). A chunk that fails because of a row is retried row by row; only the failing rows are lost, logged as `... N of M ... not saved: {"<error class> <code> (<field>)": N}`, never content. `Message` has no unique key, so this is what keeps the fallback from inserting a row twice.
+- Errors that are not about a row fail the batch: `P1xxx`, `P2021`, `P2022`, `P2024`, `P2028`, `P2034`, `P2037`, a `DriverAdapterError` whose SQLSTATE class is `08`, `40`, `53`, `55`, `57`, `58` or `XX` (connection, deadlock, resources, timeout, shutdown), and a plain `Error` with no code (pg-pool).
 - In `messages.upsert` a message that cannot be stored is skipped (no webhook, as before) and the next message goes on.
 - Tests: `test/unit/message-persistence.test.ts`; the Postgres cases are in `test/integration/history-batch.integration.test.ts` (`npm run test:integration`).
 
@@ -44,14 +50,23 @@ Branch `nyxus/2.4.0` is upstream `main` at `43079e42` (2.4.0: `2.4.0-rc3` plus t
 | 440 `connectionReplaced` | log out: session removed, new QR code | reconnect with backoff (3, 6, 12, 24 s); the 5th 440 without an open of `CONFIG_RECONNECT_STABLE_MS` (default 2 min) in between stops: closed, credentials kept |
 | 402 (temporary ban) | log out: session removed | stop: closed, credentials kept |
 | Paired number, first close after a restart (no `wuid`, no QR code yet) | stays closed, "waiting for QR code" | goes through the normal decision (reconnect with backoff on 408/428/500/515…, log out on 401/403/406) |
-| Paired number waiting for a scheduled reconnect | `/instance/connectionState` reads `close` | reads `connecting` (as in `nyxus.4`/`nyxus.5`), so Conecto's reconnect grace applies; the stored `connectionStatus` stays `close`, as upstream |
+| Paired number waiting for a scheduled reconnect | `/instance/connectionState` reads `close`, stored `close` | reads `connecting` (as in `nyxus.4`/`nyxus.5`), so Conecto's reconnect grace applies, and is stored `connecting`, so a restart during an outage connects it again at boot |
 | 408 while waiting for a pairing code | reconnect (Baileys set `creds.me`) | end the attempt, like a QR code that ran out |
 
 - Paired means pair-success stored `creds.account` (`isPairedSession`); `creds.me` alone is set by `requestPairingCode` before the phone confirms.
 - After a 440 stop, `/instance/connect` tries once more; another 440 before the connection has stayed open for `CONFIG_RECONNECT_STABLE_MS` stops again.
 - Stop: `STATUS_INSTANCE` closed, `connectionStatus: close` with the disconnection code, `CONNECTION_UPDATE` close with `statusReason` 440 or 402, and no `logout.instance`, so `/instance/connect` resumes the stored session.
 - One log line per close: `Connection closed, evaluating reconnection` with `statusCode`, `action` (`reconnect`/`stop`/`logout`), `paired`, `replacedInARow`, `delayMs`.
-- Tests: `test/unit/baileys-reconnect-nyxus.test.ts`.
+- A scheduled reconnect that fails to start is retried with the same backoff (3 s doubling to 60 s, with no attempt limit), still reading `connecting`. One dropped because a newer connection event superseded it falls back to `close`, stored and sent as `CONNECTION_UPDATE`.
+- `/instance/connect` on a number waiting to reconnect connects it now instead of returning the QR code.
+- Tests: `test/unit/baileys-reconnect-nyxus.test.ts`, `test/unit/instance-connect-waiting.test.ts`.
+
+## Stored credentials
+
+- If reading `creds` fails (Prisma `Session` row, Redis `hGetStrict`, or the file provider with a status other than 404), the auth-state loader throws `AuthStateReadError`, writes nothing, and the connection attempt is retried with the backoff above. Only a missing session (no row, no Redis field, provider 404) starts with fresh creds.
+- A `Session` row that cannot be parsed also throws, and keeps throwing until the number is logged out or the row is fixed.
+- Boot registers an instance before connecting it and logs a failed first connect, so the instance stays reachable and retries.
+- Tests: `test/unit/auth-state-read-failure.test.ts`, `test/unit/boot-register-instance.test.ts`.
 
 ## Image and version
 
