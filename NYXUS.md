@@ -15,6 +15,8 @@ Branch `nyxus/2.4.0` is upstream `main` at `43079e42` (2.4.0: `2.4.0-rc3` plus t
 | `fix(whatsapp): never reconnect a removed or logged-out number` | A number deleted while a retry was scheduled kept reconnecting after removal. See below | none |
 | `fix(auth): close a number whose stored credentials cannot be parsed` | Without it, a corrupt `Session` row kept a number in a silent `connecting` forever, and logout could not clear it. See below | none |
 | `fix(auth): save the credentials without a separate existence check` | `saveKey` dropped a creds write when its existence check failed. See below | none |
+| `fix(whatsapp): clear the removal flags when a connect starts` | A manual connect after a logout got no automatic retry when its creds read failed | none |
+| `fix(auth): write the creds of a session in order` | Unserialized creds writes could commit an older snapshot after a newer one, for example a pre-pairing one, forcing a new QR code after a restart | none |
 | `fix(whatsapp): stop the history fallback on database errors and insert in chunks` | Part of the history batch fix above | none |
 | `fix(whatsapp): keep the messageContextInfo beside a disappearing message` | Unwrapping `ephemeralMessage` dropped the outer `messageContextInfo` (`messageSecret`, needed to decrypt poll votes and edits) | none |
 | `fix(docker): stop printing the database URL` | `deploy_database.sh` and `generate_database.sh` echoed `DATABASE_URL`, password included, into the container log | none |
@@ -68,13 +70,15 @@ Branch `nyxus/2.4.0` is upstream `main` at `43079e42` (2.4.0: `2.4.0-rc3` plus t
 - `/instance/connect` on a number waiting to reconnect connects it now instead of returning the QR code.
 - `remove.instance`, `logout.instance` and `logoutInstance` cancel any scheduled reconnect or retry for good (`stopReconnecting`). A retry after a failed connect first checks that the `Instance` row still exists, and stops if it is gone; if the check itself fails, it retries anyway.
 - A `restartConnection` that fails while a retry is scheduled keeps reading `connecting`.
+- Every `connectToWhatsapp` clears `isDeleting` and `endSession` first, so a manual connect after a logout gets the normal retry.
+- The existence check treats a missing `Instance` row as removed. Conecto always keeps its instances in Postgres (it boots them from that table). With `DATABASE_SAVE_DATA_INSTANCE=false`, a retry after a failed connect would stop for good; change `instanceRemoved` before using the fork that way.
 - Tests: `test/unit/baileys-reconnect-nyxus.test.ts`, `test/unit/instance-connect-waiting.test.ts`.
 
 ## Stored credentials
 
 - If reading `creds` fails (Prisma `Session` row, Redis `hGetStrict`, or the file provider with a status other than 404), the auth-state loader throws `AuthStateReadError`, writes nothing, and the connection attempt is retried with the backoff above. Only a missing session (no row, no Redis field, provider 404) starts with fresh creds.
 - A `Session` row that cannot be parsed (`AuthStateReadError.corrupt`, a `SyntaxError` cause) also throws. After 5 consecutive such connects (`CORRUPT_CREDS_LIMIT`), the number stops retrying: `connectionStatus: close` is stored and `CONNECTION_UPDATE` is sent with `state: close` and `reconnectStopped: credentialsUnreadable`. The row is left as it is. `/instance/logout` on that closed number logs it out anyway (instead of answering "already disconnected") and deletes the row, so the next connect shows a QR code; deleting the instance also works.
-- Creds are written with one `upsert`; a failed write is logged as an error (`session.save`).
+- Creds are written with one `upsert`, one at a time per session in the order they were made (a promise chain per `sessionId`), so an older snapshot never lands after a newer one. A failed write is logged as an error (`session.save`) and the next write goes on. Redis keeps the order on its single connection; the file provider is not serialized (Conecto does not use it).
 - Boot registers an instance before connecting it and logs a failed first connect, so the instance stays reachable and retries.
 - Tests: `test/unit/auth-state-read-failure.test.ts`, `test/unit/boot-register-instance.test.ts`.
 
