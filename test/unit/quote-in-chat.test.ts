@@ -43,6 +43,12 @@ describe('quoteInChat', () => {
     expect(quoteInChat(quoted, group)).toBe(quoted);
   });
 
+  it('never moves a quote into a group chat', () => {
+    const quoted = stored({ remoteJid: memberLid, remoteJidAlt: group });
+
+    expect(quoteInChat(quoted, group)).toBe(quoted);
+  });
+
   it('keeps the group of a group message quoted in a private reply', () => {
     const quoted = stored({ remoteJid: group, participant: memberLid, participantAlt: contact });
 
