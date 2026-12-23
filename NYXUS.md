@@ -21,6 +21,7 @@ Branch `nyxus/2.4.0` is upstream `main` at `43079e42` (2.4.0: `2.4.0-rc3` plus t
 | `fix(whatsapp): keep the messageContextInfo beside a disappearing message` | Unwrapping `ephemeralMessage` dropped the outer `messageContextInfo` (`messageSecret`, needed to decrypt poll votes and edits) | none |
 | `fix(docker): stop printing the database URL` | `deploy_database.sh` and `generate_database.sh` echoed `DATABASE_URL`, password included, into the container log | none |
 | `fix(whatsapp): handle the ffmpeg error of the audio conversion` | Every converted voice note logged an uncaught "Output stream closed" from fluent-ffmpeg. The voice-note duration needs no fork change: 2.4.0's Baileys measures it with `music-metadata` (`nyxus.5` showed 13 s for short notes, from `audio-decode` reading the whole 64 KiB Buffer pool). Known and accepted: the waveform of short notes (under ~5 s) can still be drawn from other audio, for the same `audio-decode` reason | none |
+| `fix(database): run raw SQL in the schema of the connection URI` | The Prisma 7 pg adapter applies `?schema=` only to model queries, so `$queryRaw`/`$executeRaw` (stored-message lookup for quotes, edits and retries, chat labels, unread counts, Chatwoot ids) ran against `public`: quoted sends answered 400 and edits failed under `schema=evolution_api`. See below | none (no issue or PR found on 2026-12-22) |
 | `ci: build the Nyxus image on nyxus tags` | Upstream workflows removed; `nyxus-image.yml` builds the image | n/a |
 
 ## Dropped from `2.4.0-rc2-nyxus.5` because 2.4.0 covers it
@@ -49,7 +50,7 @@ Branch `nyxus/2.4.0` is upstream `main` at `43079e42` (2.4.0: `2.4.0-rc3` plus t
 
 ## Integration tests
 
-`npm run test:integration` deploys the migrations, starts `dist/main.js` (run `npm run build` first) on port 38080, and needs a throwaway Postgres and Redis. Pass them on the command line, never in a file: `DATABASE_CONNECTION_URI='postgresql://…/<scratch db>?schema=public' CACHE_REDIS_URI='redis://localhost:6379/<free db>' npm run test:integration`. Run it before every tag; the fork has no CI tests.
+`npm run test:integration` deploys the migrations, starts `dist/main.js` (run `npm run build` first) on port 38080, and needs a throwaway Postgres and Redis. Pass them on the command line, never in a file: `DATABASE_CONNECTION_URI='postgresql://…/<scratch db>?schema=public' CACHE_REDIS_URI='redis://localhost:6379/<free db>' npm run test:integration`. Run it before every tag; the fork has no CI tests. Run it also with a non-public schema (`?schema=evolution_it`), as production uses one; the harness and `raw-sql-schema.integration.test.ts` follow the schema of the URI.
 
 ## Reconnection
 
@@ -82,6 +83,10 @@ Branch `nyxus/2.4.0` is upstream `main` at `43079e42` (2.4.0: `2.4.0-rc3` plus t
 - Creds are written with one `upsert`, one at a time per session in the order they were made (a promise chain per `sessionId`), so an older snapshot never lands after a newer one. A failed write is logged as an error (`session.save`) and the next write goes on. Redis keeps the order on its single connection; the file provider is not serialized (Conecto does not use it).
 - Boot registers an instance before connecting it and logs a failed first connect, so the instance stays reachable and retries.
 - Tests: `test/unit/auth-state-read-failure.test.ts`, `test/unit/boot-register-instance.test.ts`.
+
+## Database schema
+
+With `DATABASE_PROVIDER=postgresql` and a `schema` other than `public` in `DATABASE_CONNECTION_URI`, every pooled connection starts with `-c search_path=<schema>` (only that schema, no fallback to `public`), so raw SQL and model queries read the same tables. It is skipped when the URI already has an `options` parameter, and for `psql_bouncer`, because PgBouncer may refuse the `options` startup parameter; raw SQL there still runs against `public`. Tests: `test/unit/postgres-schema.test.ts`, `test/integration/raw-sql-schema.integration.test.ts`.
 
 ## Image and version
 
