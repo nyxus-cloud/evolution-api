@@ -181,6 +181,7 @@ import { v4 } from 'uuid';
 import {
   backoffMs,
   closeAction,
+  CORRUPT_CREDS_LIMIT,
   isLogoutStreamError,
   isPairedSession,
   ReconnectCircuit,
@@ -319,6 +320,8 @@ export class BaileysStartupService extends ChannelStartupService {
   private replacedStreak = new ReplacedStreak(this.configService.get<Baileys>('BAILEYS').RECONNECT.STABLE_MS);
   private reconnectTimer: NodeJS.Timeout | undefined;
   private reconnectWaiting = false;
+  private corruptCredsReads = 0;
+  private gaveUpOnCreds = false;
 
   // Cumulative history sync counters (reset on new sync or completion)
   private historySyncMessageCount = 0;
@@ -402,21 +405,24 @@ export class BaileysStartupService extends ChannelStartupService {
     const provider = this.configService.get<ProviderSession>('PROVIDER');
 
     if (provider?.ENABLED) {
-      const authState = await this.authStateProvider.authStateProvider(this.instance.id);
-
-      await authState.removeCreds();
+      await this.removeAuthState(
+        () => this.authStateProvider.authStateProvider(this.instance.id),
+        () => this.providerFiles.removeSession(this.instance.id),
+      );
     }
 
     if (cache?.REDIS.ENABLED && cache?.REDIS.SAVE_INSTANCES) {
-      const authState = await useMultiFileAuthStateRedisDb(this.instance.id, this.cache);
-
-      await authState.removeCreds();
+      await this.removeAuthState(
+        () => useMultiFileAuthStateRedisDb(this.instance.id, this.cache),
+        () => this.cache.delete(this.instance.id),
+      );
     }
 
     if (db.SAVE_DATA.INSTANCE) {
-      const authState = await useMultiFileAuthStatePrisma(this.instance.id, this.cache);
-
-      await authState.removeCreds();
+      await this.removeAuthState(
+        () => useMultiFileAuthStatePrisma(this.instance.id, this.cache),
+        async () => (cache?.REDIS.ENABLED ? await this.cache.delete(this.instance.id) : undefined),
+      );
     }
 
     const sessionExists = await this.prismaRepository.session.findFirst({ where: { sessionId: this.instanceId } });
@@ -427,6 +433,22 @@ export class BaileysStartupService extends ChannelStartupService {
     await this.persistConnectionStatus('close', eventOrder);
 
     this.instance.qrcode = { count: 0 };
+  }
+
+  private async removeAuthState(
+    load: () => Promise<{ removeCreds: () => Promise<void> }>,
+    removeUnreadable: () => Promise<unknown>,
+  ) {
+    let authState: { removeCreds: () => Promise<void> };
+    try {
+      authState = await load();
+    } catch (error) {
+      if (!(error instanceof AuthStateReadError)) throw error;
+      await removeUnreadable();
+      return;
+    }
+
+    await authState.removeCreds();
   }
 
   public async getProfileName() {
@@ -1099,7 +1121,7 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   private retryFailedConnect(error: unknown): boolean {
-    if (this.isDeleting || this.endSession || this.reconnectTimer) return false;
+    if (this.isDeleting || this.endSession || this.reconnectTimer || this.gaveUpOnCreds) return false;
     this.reconnectAttempts++;
     const delayMs = backoffMs(this.reconnectAttempts);
     this.logger.warn({
@@ -1126,6 +1148,7 @@ export class BaileysStartupService extends ChannelStartupService {
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;
     this.reconnectWaiting = false;
+    this.gaveUpOnCreds = false;
     try {
       this.loadChatwoot();
       this.loadSettings();
@@ -1137,14 +1160,44 @@ export class BaileysStartupService extends ChannelStartupService {
         onMessageReceive: this.messageHandle['messages.upsert'].bind(this),
       });
 
-      return await this.createClient(number);
+      const client = await this.createClient(number);
+      this.corruptCredsReads = 0;
+      return client;
     } catch (error) {
       this.logger.error(error);
-      if (error instanceof AuthStateReadError && this.retryFailedConnect(error)) {
-        this.stateConnection = { state: 'connecting', statusReason: this.stateConnection?.statusReason };
+      if (error instanceof AuthStateReadError) {
+        await this.handleAuthStateReadError(error);
+      } else {
+        this.corruptCredsReads = 0;
       }
       throw new InternalServerErrorException(error?.toString());
     }
+  }
+
+  private async handleAuthStateReadError(error: AuthStateReadError) {
+    this.corruptCredsReads = error.corrupt ? this.corruptCredsReads + 1 : 0;
+
+    if (this.corruptCredsReads < CORRUPT_CREDS_LIMIT) {
+      if (this.retryFailedConnect(error)) {
+        this.stateConnection = { state: 'connecting', statusReason: this.stateConnection?.statusReason };
+      }
+      return;
+    }
+
+    this.corruptCredsReads = 0;
+    this.gaveUpOnCreds = true;
+    this.logger.error({
+      message: 'Not reconnecting: stored credentials cannot be parsed; log out or delete the instance to pair again',
+      instanceName: this.instance.name,
+    });
+    this.stateConnection = { state: 'close', statusReason: this.stateConnection?.statusReason };
+    const eventOrder = ++this.connectionEventOrder;
+    await this.persistConnectionStatus('close', eventOrder);
+    this.sendDataWebhook(Events.CONNECTION_UPDATE, {
+      instance: this.instance.name,
+      ...this.stateConnection,
+      reconnectStopped: 'credentialsUnreadable',
+    });
   }
 
   public async reloadConnection(): Promise<WASocket> {

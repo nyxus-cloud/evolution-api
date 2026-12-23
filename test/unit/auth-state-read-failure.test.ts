@@ -13,6 +13,7 @@ const session = vi.hoisted(() => ({
   findUnique: vi.fn(),
   create: vi.fn(async () => ({})),
   update: vi.fn(async () => ({})),
+  upsert: vi.fn(async () => ({})),
   delete: vi.fn(async () => ({})),
 }));
 
@@ -34,27 +35,32 @@ beforeEach(() => {
   session.findUnique.mockReset();
   session.create.mockClear();
   session.update.mockClear();
+  session.upsert.mockClear();
 });
 
 describe('Prisma auth state', () => {
   it('fails when the Session row cannot be read, and writes nothing', async () => {
     session.findUnique.mockRejectedValue(new Error('Connection terminated unexpectedly'));
 
-    await expect(useMultiFileAuthStatePrisma('read-fails', new CacheService(undefined))).rejects.toBeInstanceOf(
-      AuthStateReadError,
-    );
+    const error = await useMultiFileAuthStatePrisma('read-fails', new CacheService(undefined)).catch((e) => e);
+
+    expect(error).toBeInstanceOf(AuthStateReadError);
+    expect(error.corrupt).toBe(false);
     expect(session.create).not.toHaveBeenCalled();
     expect(session.update).not.toHaveBeenCalled();
+    expect(session.upsert).not.toHaveBeenCalled();
   });
 
   it('fails on a Session row it cannot parse, and writes nothing', async () => {
     session.findUnique.mockResolvedValue({ sessionId: 's', creds: '{not json' });
 
-    await expect(useMultiFileAuthStatePrisma('corrupt', new CacheService(undefined))).rejects.toBeInstanceOf(
-      AuthStateReadError,
-    );
+    const error = await useMultiFileAuthStatePrisma('corrupt', new CacheService(undefined)).catch((e) => e);
+
+    expect(error).toBeInstanceOf(AuthStateReadError);
+    expect(error.corrupt).toBe(true);
     expect(session.create).not.toHaveBeenCalled();
     expect(session.update).not.toHaveBeenCalled();
+    expect(session.upsert).not.toHaveBeenCalled();
   });
 
   it('loads the stored credentials', async () => {

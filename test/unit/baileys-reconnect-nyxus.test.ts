@@ -3,8 +3,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('@api/server.module', () => ({ chatbotController: { emit: vi.fn() } }));
 
+const loadPrismaAuthState = vi.hoisted(() => vi.fn());
+vi.mock('@utils/use-multi-file-auth-state-prisma', () => ({ default: loadPrismaAuthState }));
+
 import {
   closeAction,
+  CORRUPT_CREDS_LIMIT,
   isPairedSession,
   ReconnectCircuit,
   REPLACED_RECONNECT_LIMIT,
@@ -148,6 +152,7 @@ describe('BaileysStartupService close handling', () => {
       _lastStream515At: 0,
       isDeleting: false,
       endSession: false,
+      corruptCredsReads: 0,
       prismaRepository: {
         instance: { findUnique: vi.fn(async () => ({ id: 'instance-id' })) },
         session: { findFirst: vi.fn(async () => ({ sessionId: 'instance-id' })), delete: vi.fn(async () => ({})) },
@@ -431,5 +436,64 @@ describe('BaileysStartupService close handling', () => {
     await expect(service.restartConnection()).rejects.toBeDefined();
 
     expect(service.connectionStatus.state).toBe('close');
+  });
+
+  it('gives up on stored credentials that cannot be parsed, says so, and leaves them in place', async () => {
+    const corrupt = () => new AuthStateReadError('creds', new SyntaxError('Unexpected token n in JSON'));
+    const service = withRealConnect(
+      fakeService({ creds: pairedCreds, wuid: ownJid }),
+      vi.fn(async () => {
+        throw corrupt();
+      }),
+    );
+
+    await expect(service.connectToWhatsapp()).rejects.toBeDefined();
+    await vi.advanceTimersByTimeAsync(600_000);
+
+    expect(service.createClient).toHaveBeenCalledTimes(CORRUPT_CREDS_LIMIT);
+    expect(service.connectionStatus.state).toBe('close');
+    expect(service.waitingToReconnect).toBe(false);
+    expect(service.persistConnectionStatus).toHaveBeenLastCalledWith('close', expect.any(Number));
+    expect(service.sendDataWebhook).toHaveBeenLastCalledWith(
+      Events.CONNECTION_UPDATE,
+      expect.objectContaining({ state: 'close' }),
+    );
+    expect(service.clearStoredCredentials).not.toHaveBeenCalled();
+    expect(service.prismaRepository.session.delete).not.toHaveBeenCalled();
+  });
+
+  it('keeps retrying stored credentials that cannot be read while the store is down', async () => {
+    const service = withRealConnect(
+      fakeService({ creds: pairedCreds, wuid: ownJid }),
+      vi.fn(async () => {
+        throw new AuthStateReadError('creds', new Error('Connection terminated unexpectedly'));
+      }),
+    );
+
+    await expect(service.connectToWhatsapp()).rejects.toBeDefined();
+    await vi.advanceTimersByTimeAsync(600_000);
+
+    expect(service.createClient.mock.calls.length).toBeGreaterThan(CORRUPT_CREDS_LIMIT + 3);
+    expect(service.connectionStatus.state).toBe('connecting');
+  });
+
+  it('clears stored credentials it cannot parse on logout', async () => {
+    const service = fakeService({ creds: pairedCreds, wuid: ownJid });
+    delete service.clearStoredCredentials;
+    service.instance.id = 'instance-id';
+    service.configService = {
+      get: (key: string) =>
+        ({
+          DATABASE: { SAVE_DATA: { INSTANCE: true } },
+          CACHE: { REDIS: { ENABLED: false } },
+          PROVIDER: { ENABLED: false },
+        })[key] ?? {},
+    };
+    loadPrismaAuthState.mockRejectedValue(new AuthStateReadError('creds', new SyntaxError('Unexpected token')));
+
+    await service.clearStoredCredentials();
+
+    expect(service.prismaRepository.session.delete).toHaveBeenCalledWith({ where: { sessionId: 'instance-id' } });
+    expect(service.persistConnectionStatus).toHaveBeenLastCalledWith('close', expect.any(Number));
   });
 });
