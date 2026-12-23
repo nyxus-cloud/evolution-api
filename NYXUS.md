@@ -20,6 +20,7 @@ Branch `nyxus/2.4.0` is upstream `main` at `43079e42` (2.4.0: `2.4.0-rc3` plus t
 | `fix(whatsapp): stop the history fallback on database errors and insert in chunks` | Part of the history batch fix above | none |
 | `fix(whatsapp): keep the messageContextInfo beside a disappearing message` | Unwrapping `ephemeralMessage` dropped the outer `messageContextInfo` (`messageSecret`, needed to decrypt poll votes and edits) | none |
 | `fix(docker): stop printing the database URL` | `deploy_database.sh` and `generate_database.sh` echoed `DATABASE_URL`, password included, into the container log | none |
+| `fix(whatsapp): handle the ffmpeg error of the audio conversion` | Every converted voice note logged an uncaught "Output stream closed" from fluent-ffmpeg. The voice-note duration needs no fork change: 2.4.0's Baileys measures it with `music-metadata` (`nyxus.5` showed 13 s for short notes, from `audio-decode` reading the whole 64 KiB Buffer pool). Known and accepted: the waveform of short notes (under ~5 s) can still be drawn from other audio, for the same `audio-decode` reason | none |
 | `ci: build the Nyxus image on nyxus tags` | Upstream workflows removed; `nyxus-image.yml` builds the image | n/a |
 
 ## Dropped from `2.4.0-rc2-nyxus.5` because 2.4.0 covers it
