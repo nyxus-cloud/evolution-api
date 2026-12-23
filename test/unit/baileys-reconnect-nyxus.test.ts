@@ -13,6 +13,7 @@ import {
 } from '@api/integrations/channel/whatsapp/baileys-reconnect';
 import { BaileysStartupService } from '@api/integrations/channel/whatsapp/whatsapp.baileys.service';
 import { Events } from '@api/types/wa.types';
+import { AuthStateReadError } from '@utils/auth-state-read-error';
 
 const ownJid = ['5511', '999999999'].join('') + ':12@s.whatsapp.net';
 const pairedCreds = { me: { id: ownJid }, account: { details: new Uint8Array([1]) } };
@@ -292,6 +293,31 @@ describe('BaileysStartupService close handling', () => {
       Events.CONNECTION_UPDATE,
       expect.objectContaining({ state: 'close' }),
     );
+  });
+
+  it('retries a connect whose stored credentials could not be read, without reading connecting as close', async () => {
+    const service = fakeService({ creds: pairedCreds, wuid: ownJid });
+    delete service.connectToWhatsapp;
+    Object.assign(service, {
+      loadChatwoot: vi.fn(),
+      loadSettings: vi.fn(),
+      loadWebhook: vi.fn(),
+      loadProxy: vi.fn(),
+      messageProcessor: { mount: vi.fn() },
+      messageHandle: { 'messages.upsert': vi.fn() },
+      createClient: vi
+        .fn()
+        .mockRejectedValueOnce(new AuthStateReadError('creds', new Error('connection terminated')))
+        .mockResolvedValue({}),
+    });
+
+    await expect(service.connectToWhatsapp()).rejects.toBeDefined();
+    expect(service.connectionStatus.state).toBe('connecting');
+    expect(service.waitingToReconnect).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(service.createClient).toHaveBeenCalledTimes(2);
+    expect(service.waitingToReconnect).toBe(false);
   });
 
   it('logs out a paired number on 401', async () => {

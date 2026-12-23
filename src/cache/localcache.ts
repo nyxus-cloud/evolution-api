@@ -53,16 +53,20 @@ export class LocalCache implements ICache {
 
   async hGet(key: string, field: string) {
     try {
-      const data = LocalCache.localCache.get(this.buildKey(key)) as object;
-
-      if (data && field in data) {
-        return JSON.parse(data[field], BufferJSON.reviver);
-      }
-
-      return null;
+      return await this.hGetStrict(key, field);
     } catch (error) {
       this.logger.error(error);
     }
+  }
+
+  async hGetStrict(key: string, field: string) {
+    const data = LocalCache.localCache.get(this.buildKey(key)) as object;
+
+    if (data && field in data) {
+      return JSON.parse(data[field], BufferJSON.reviver);
+    }
+
+    return null;
   }
 
   async hSet(key: string, field: string, value: any) {

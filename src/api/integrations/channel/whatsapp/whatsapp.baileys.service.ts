@@ -97,6 +97,7 @@ import ffmpegPath from '@ffmpeg-installer/ffmpeg';
 import { Boom } from '@hapi/boom';
 import { createId as cuid } from '@paralleldrive/cuid2';
 import { Instance, InstanceConnectionStatus, Message, Prisma } from '@prisma/client';
+import { AuthStateReadError } from '@utils/auth-state-read-error';
 import { createJid } from '@utils/createJid';
 import { fetchLatestWaWebVersion } from '@utils/fetchLatestWaWebVersion';
 import { jsonPath } from '@utils/jsonPath';
@@ -1112,6 +1113,10 @@ export class BaileysStartupService extends ChannelStartupService {
       return await this.createClient(number);
     } catch (error) {
       this.logger.error(error);
+      if (error instanceof AuthStateReadError) {
+        this.stateConnection = { state: 'connecting', statusReason: this.stateConnection?.statusReason };
+        this.retryFailedConnect(error);
+      }
       throw new InternalServerErrorException(error?.toString());
     }
   }

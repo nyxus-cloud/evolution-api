@@ -1,6 +1,7 @@
 import { CacheService } from '@api/services/cache.service';
 import { Logger } from '@config/logger.config';
 import { idsOfType } from '@utils/auth-state-key-ids';
+import { AuthStateReadError } from '@utils/auth-state-read-error';
 import { AuthenticationCreds, AuthenticationState, initAuthCreds, proto, SignalDataTypeMap } from 'baileys';
 
 export async function useMultiFileAuthStateRedisDb(
@@ -48,7 +49,15 @@ export async function useMultiFileAuthStateRedisDb(
     }
   }
 
-  const creds: AuthenticationCreds = (await readData('creds')) || initAuthCreds();
+  const readCreds = async (): Promise<AuthenticationCreds | null> => {
+    try {
+      return await cache.hGetStrict(instanceName, 'creds');
+    } catch (error) {
+      throw new AuthStateReadError('creds', error);
+    }
+  };
+
+  const creds: AuthenticationCreds = (await readCreds()) || initAuthCreds();
 
   return {
     state: {

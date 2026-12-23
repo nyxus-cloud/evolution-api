@@ -4,6 +4,7 @@ import { CacheConf, configService } from '@config/env.config';
 import { Logger } from '@config/logger.config';
 import { INSTANCE_DIR } from '@config/path.config';
 import { decodeFileId, idsOfType } from '@utils/auth-state-key-ids';
+import { AuthStateReadError } from '@utils/auth-state-read-error';
 import { AuthenticationState, BufferJSON, initAuthCreds, SignalDataTypeMap, WAProto as proto } from 'baileys';
 import fs from 'fs/promises';
 import path from 'path';
@@ -53,6 +54,22 @@ export async function getAuthKey(sessionId: string): Promise<any> {
     return JSON.parse(auth?.creds);
   } catch {
     return null;
+  }
+}
+
+async function readStoredCreds(sessionId: string): Promise<any> {
+  let row: { creds: string | null } | null;
+  try {
+    row = await prismaRepository.session.findUnique({ where: { sessionId: sessionId } });
+  } catch (error) {
+    throw new AuthStateReadError('creds', error);
+  }
+  if (!row) return null;
+
+  try {
+    return JSON.parse(JSON.parse(row.creds), BufferJSON.reviver);
+  } catch (error) {
+    throw new AuthStateReadError('creds', error);
   }
 }
 
@@ -178,7 +195,7 @@ export default async function useMultiFileAuthStatePrisma(
     return idsOfType(type, names).map((id) => decodeFileId(type, id));
   }
 
-  let creds = await readData('creds');
+  let creds = await readStoredCreds(sessionId);
   if (!creds) {
     creds = initAuthCreds();
     await writeData(creds, 'creds');
