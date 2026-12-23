@@ -36,6 +36,7 @@
 
 import { ProviderFiles } from '@api/provider/sessions';
 import { Logger } from '@config/logger.config';
+import { AuthStateReadError } from '@utils/auth-state-read-error';
 import { AuthenticationCreds, AuthenticationState, BufferJSON, initAuthCreds, proto, SignalDataTypeMap } from 'baileys';
 import { isNotEmpty } from 'class-validator';
 
@@ -54,7 +55,7 @@ export class AuthStateProvider {
     const [, error] = await this.providerFiles.create(instance);
     if (error) {
       this.logger.error(['Failed to create folder on file server', error?.message, error?.stack]);
-      return;
+      throw new AuthStateReadError('creds', error);
     }
 
     const writeData = async (data: any, key: string): Promise<any> => {
@@ -102,7 +103,17 @@ export class AuthStateProvider {
       return;
     };
 
-    const creds: AuthenticationCreds = (await readData('creds')) || initAuthCreds();
+    const readCreds = async (): Promise<AuthenticationCreds | undefined> => {
+      const [response, error] = await this.providerFiles.read(instance, 'creds');
+      if (error && response?.status !== 404) {
+        throw new AuthStateReadError('creds', error);
+      }
+      if (!error && isNotEmpty(response?.data)) {
+        return JSON.parse(JSON.stringify(response.data), BufferJSON.reviver);
+      }
+    };
+
+    const creds: AuthenticationCreds = (await readCreds()) || initAuthCreds();
 
     return {
       state: {

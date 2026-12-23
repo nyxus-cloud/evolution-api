@@ -1,15 +1,20 @@
 import { Client } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import { DATABASE_URI } from './env';
+import { DATABASE_CLIENT } from './env';
 
-const db = new Client({ connectionString: DATABASE_URI });
+const db = new Client(DATABASE_CLIENT);
 
 beforeAll(() => db.connect());
 afterAll(() => db.end());
 
 const indexes = async (table: string) =>
-  (await db.query('SELECT indexname, indexdef FROM pg_indexes WHERE tablename = $1', [table])).rows as {
+  (
+    await db.query(
+      'SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename = $1',
+      [table],
+    )
+  ).rows as {
     indexname: string;
     indexdef: string;
   }[];
@@ -18,7 +23,7 @@ describe('database schema', () => {
   it('stores chat and contact names longer than 100 characters', async () => {
     const { rows } = await db.query(
       `SELECT table_name, column_name, data_type FROM information_schema.columns
-       WHERE (table_name, column_name) IN (('Chat', 'name'), ('Contact', 'pushName'), ('Message', 'pushName'))`,
+       WHERE table_schema = current_schema() AND (table_name, column_name) IN (('Chat', 'name'), ('Contact', 'pushName'), ('Message', 'pushName'))`,
     );
     expect(rows).toHaveLength(3);
     expect(rows.every((row) => row.data_type === 'text')).toBe(true);
@@ -46,8 +51,8 @@ describe('database schema', () => {
       await db.query('SET LOCAL enable_seqscan = off');
       await db.query('SET LOCAL plan_cache_mode = force_custom_plan');
       await db.query(
-        `PREPARE key_path(text, text, jsonb) AS SELECT "id" FROM "public"."Message"
-         WHERE ("public"."Message"."instanceId" = $1 AND ("public"."Message"."key"#>ARRAY[$2]::text[])::jsonb::jsonb = $3)`,
+        `PREPARE key_path(text, text, jsonb) AS SELECT "id" FROM "Message"
+         WHERE ("Message"."instanceId" = $1 AND ("Message"."key"#>ARRAY[$2]::text[])::jsonb::jsonb = $3)`,
       );
       const plan = (await db.query(`EXPLAIN EXECUTE key_path('instance-id', 'id', '"ABC"')`)).rows
         .map((row) => row['QUERY PLAN'])

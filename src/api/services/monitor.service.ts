@@ -296,6 +296,8 @@ export class WAMonitoringService {
       ownerJid: instanceData.ownerJid,
     });
 
+    this.waInstances[instanceData.instanceName] = instance;
+
     if (
       instanceData.connectionStatus === 'open' ||
       instanceData.connectionStatus === 'connecting' ||
@@ -308,14 +310,18 @@ export class WAMonitoringService {
       this.logger.info(
         `Auto-connecting instance "${instanceData.instanceName}" (status: ${instanceData.connectionStatus})`,
       );
-      await instance.connectToWhatsapp();
+      try {
+        await instance.connectToWhatsapp();
+      } catch (error) {
+        this.logger.error(
+          `Auto-connect failed for instance "${instanceData.instanceName}": ${error?.message ?? error}`,
+        );
+      }
     } else {
       this.logger.info(
         `Skipping auto-connect for instance "${instanceData.instanceName}" (status: ${instanceData.connectionStatus || 'close'})`,
       );
     }
-
-    this.waInstances[instanceData.instanceName] = instance;
   }
 
   private async loadBootInstances<T>(items: readonly T[], read: (item: T) => InstanceDto | Promise<InstanceDto>) {
@@ -416,6 +422,8 @@ export class WAMonitoringService {
 
   private removeInstance() {
     this.eventEmitter.on('remove.instance', async (instanceName: string) => {
+      this.waInstances[instanceName]?.stopReconnecting?.();
+
       try {
         await this.waInstances[instanceName]?.sendDataWebhook(Events.REMOVE_INSTANCE, null);
       } catch (error) {
@@ -443,6 +451,8 @@ export class WAMonitoringService {
       this.logger.warn(`Instance "${instanceName}" - REMOVED`);
     });
     this.eventEmitter.on('logout.instance', async (instanceName: string) => {
+      this.waInstances[instanceName]?.stopReconnecting?.();
+
       try {
         await this.waInstances[instanceName]?.sendDataWebhook(Events.LOGOUT_INSTANCE, null);
 

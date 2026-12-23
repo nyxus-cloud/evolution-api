@@ -38,6 +38,16 @@ export class CacheService {
     }
   }
 
+  /** Like `hGet`, but a failed read throws instead of looking like a missing field. */
+  public async hGetStrict(key: string, field: string) {
+    if (!this.cache) {
+      return null;
+    }
+    const data = await this.cache.hGetStrict(key, field);
+
+    return data ? JSON.parse(data, BufferJSON.reviver) : null;
+  }
+
   async set(key: string, value: any, ttl?: number) {
     if (!this.cache) {
       return;

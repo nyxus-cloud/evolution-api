@@ -4,6 +4,7 @@ import {
   ArchiveChatDto,
   BlockUserDto,
   DeleteMessage,
+  FindLidPhonesDto,
   getBase64FromMediaMessageDto,
   LastMessage,
   MarkChatUnreadDto,
@@ -60,6 +61,14 @@ import {
   StatusMessage,
   TypeButton,
 } from '@api/dto/sendMessage.dto';
+import {
+  countReason,
+  CountsByReason,
+  describePersistError,
+  insertManyResilient,
+  missingMessageColumns,
+  topLevelMessageKeys,
+} from '@api/integrations/channel/whatsapp/helpers/messagePersistence.helper';
 import { chatwootImport } from '@api/integrations/chatbot/chatwoot/utils/chatwoot-import-helper';
 import * as s3Service from '@api/integrations/storage/s3/libs/minio.server';
 import { ProviderFiles } from '@api/provider/sessions';
@@ -88,6 +97,7 @@ import ffmpegPath from '@ffmpeg-installer/ffmpeg';
 import { Boom } from '@hapi/boom';
 import { createId as cuid } from '@paralleldrive/cuid2';
 import { Instance, InstanceConnectionStatus, Message, Prisma } from '@prisma/client';
+import { AuthStateReadError } from '@utils/auth-state-read-error';
 import { createJid } from '@utils/createJid';
 import { fetchLatestWaWebVersion } from '@utils/fetchLatestWaWebVersion';
 import { jsonPath } from '@utils/jsonPath';
@@ -168,10 +178,20 @@ import sharp from 'sharp';
 import { PassThrough, Readable } from 'stream';
 import { v4 } from 'uuid';
 
-import { isLogoutStreamError, ReconnectCircuit, reconnectDelayMs } from './baileys-reconnect';
+import {
+  backoffMs,
+  closeAction,
+  CORRUPT_CREDS_LIMIT,
+  isLogoutStreamError,
+  isPairedSession,
+  ReconnectCircuit,
+  ReplacedStreak,
+  waitsForQrCode,
+} from './baileys-reconnect';
 import { BaileysMessageProcessor } from './baileysMessage.processor';
 import { shouldPersistConnectionStatus } from './helpers/connectionStatus.helper';
 import { buildInteractiveBizNode, buildListBizNode, toNativeFlowButton } from './helpers/interactiveMessage.helper';
+import { quoteInChat } from './helpers/quoteInChat.helper';
 import { shouldHandleSocketClose, SocketRestartError } from './helpers/socketRestart.helper';
 import { useVoiceCallsBaileys } from './voiceCalls/useVoiceCallsBaileys';
 
@@ -298,7 +318,11 @@ export class BaileysStartupService extends ChannelStartupService {
   private _lastStream515At = 0;
   private reconnectAttempts = 0;
   private reconnectCircuit = new ReconnectCircuit(this.configService.get<Baileys>('BAILEYS').RECONNECT);
+  private replacedStreak = new ReplacedStreak(this.configService.get<Baileys>('BAILEYS').RECONNECT.STABLE_MS);
   private reconnectTimer: NodeJS.Timeout | undefined;
+  private reconnectWaiting = false;
+  private corruptCredsReads = 0;
+  private gaveUpOnCreds = false;
 
   // Cumulative history sync counters (reset on new sync or completion)
   private historySyncMessageCount = 0;
@@ -333,6 +357,7 @@ export class BaileysStartupService extends ChannelStartupService {
 
   public async logoutInstance() {
     // Mark instance as deleting to prevent reconnection attempts.
+    this.stopReconnecting();
     this.isDeleting = true;
     this.endSession = true;
     const eventOrder = ++this.connectionEventOrder;
@@ -381,21 +406,24 @@ export class BaileysStartupService extends ChannelStartupService {
     const provider = this.configService.get<ProviderSession>('PROVIDER');
 
     if (provider?.ENABLED) {
-      const authState = await this.authStateProvider.authStateProvider(this.instance.id);
-
-      await authState.removeCreds();
+      await this.removeAuthState(
+        () => this.authStateProvider.authStateProvider(this.instance.id),
+        () => this.providerFiles.removeSession(this.instance.id),
+      );
     }
 
     if (cache?.REDIS.ENABLED && cache?.REDIS.SAVE_INSTANCES) {
-      const authState = await useMultiFileAuthStateRedisDb(this.instance.id, this.cache);
-
-      await authState.removeCreds();
+      await this.removeAuthState(
+        () => useMultiFileAuthStateRedisDb(this.instance.id, this.cache),
+        () => this.cache.delete(this.instance.id),
+      );
     }
 
     if (db.SAVE_DATA.INSTANCE) {
-      const authState = await useMultiFileAuthStatePrisma(this.instance.id, this.cache);
-
-      await authState.removeCreds();
+      await this.removeAuthState(
+        () => useMultiFileAuthStatePrisma(this.instance.id, this.cache),
+        async () => (cache?.REDIS.ENABLED ? await this.cache.delete(this.instance.id) : undefined),
+      );
     }
 
     const sessionExists = await this.prismaRepository.session.findFirst({ where: { sessionId: this.instanceId } });
@@ -406,6 +434,22 @@ export class BaileysStartupService extends ChannelStartupService {
     await this.persistConnectionStatus('close', eventOrder);
 
     this.instance.qrcode = { count: 0 };
+  }
+
+  private async removeAuthState(
+    load: () => Promise<{ removeCreds: () => Promise<void> }>,
+    removeUnreadable: () => Promise<unknown>,
+  ) {
+    let authState: { removeCreds: () => Promise<void> };
+    try {
+      authState = await load();
+    } catch (error) {
+      if (!(error instanceof AuthStateReadError)) throw error;
+      await removeUnreadable();
+      return;
+    }
+
+    await authState.removeCreds();
   }
 
   public async getProfileName() {
@@ -613,9 +657,9 @@ export class BaileysStartupService extends ChannelStartupService {
 
       const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
 
-      // FIX: Do not reconnect if it's the initial connection (waiting for QR code)
-      // This prevents infinite loop that blocks QR code generation
-      const isInitialConnection = !this.instance.wuid && (this.instance.qrcode?.count ?? 0) === 0;
+      const isPaired = isPairedSession(this.instance.authState?.state?.creds);
+      const isInitialConnection = waitsForQrCode(!!this.instance.wuid, this.instance.qrcode?.count ?? 0, isPaired);
+      const replacedInARow = this.replacedStreak.closed(statusCode);
 
       const recentStream515 = Date.now() - this._lastStream515At < BaileysStartupService.STREAM_515_RECONNECT_GRACE_MS;
 
@@ -633,19 +677,42 @@ export class BaileysStartupService extends ChannelStartupService {
         return;
       }
 
-      const isLoggedIn = !!this.instance.authState?.state?.creds?.me?.id;
-      const delayMs = reconnectDelayMs(statusCode, this.reconnectAttempts + 1, recentStream515, isLoggedIn);
+      const action = closeAction(statusCode, this.reconnectAttempts + 1, recentStream515, isPaired, replacedInARow);
+      const delayMs = action.type === 'reconnect' ? action.delayMs : false;
 
       this.logger.info({
         message: 'Connection closed, evaluating reconnection',
         statusCode,
-        shouldReconnect: delayMs !== false,
+        action: action.type,
+        paired: isPaired,
+        replacedInARow,
         delayMs,
         instanceName: this.instance.name,
       });
 
       const stopped = delayMs === false ? undefined : this.reconnectCircuit.allow(this.reconnectAttempts + 1);
-      if (stopped && stopped !== 'retry') {
+      if (action.type === 'stop') {
+        this.logger.warn({
+          message: 'Not reconnecting: connection closed, credentials kept',
+          statusCode,
+          replacedInARow,
+          instanceName: this.instance.name,
+        });
+        this.sendDataWebhook(Events.STATUS_INSTANCE, {
+          instance: this.instance.name,
+          status: 'closed',
+          disconnectionAt: new Date(),
+          disconnectionReasonCode: statusCode,
+          disconnectionObject: JSON.stringify(lastDisconnect),
+        });
+        await this.persistConnectionStatus('close', eventOrder, {
+          disconnectionAt: new Date(),
+          disconnectionReasonCode: statusCode,
+          disconnectionObject: JSON.stringify(lastDisconnect),
+        });
+        if (eventOrder !== this.connectionEventOrder) return;
+        this.sendDataWebhook(Events.CONNECTION_UPDATE, { instance: this.instance.name, ...this.stateConnection });
+      } else if (stopped && stopped !== 'retry') {
         this.logger.warn({
           message: 'Not reconnecting: automatic reconnect limit reached',
           reason: stopped,
@@ -661,14 +728,12 @@ export class BaileysStartupService extends ChannelStartupService {
           reconnectStopped: stopped,
         });
       } else if (delayMs !== false) {
+        if (isPaired) {
+          this.stateConnection = { state: 'connecting', statusReason: statusCode };
+        }
         this.reconnectAttempts++;
-        clearTimeout(this.reconnectTimer);
-        this.reconnectTimer = setTimeout(async () => {
-          this.reconnectTimer = undefined;
-          if (this.isDeleting || this.endSession || eventOrder !== this.connectionEventOrder) return;
-          await this.connectToWhatsapp(this.phoneNumber);
-        }, delayMs);
-        await this.persistConnectionStatus('close', eventOrder);
+        this.scheduleReconnect(delayMs, eventOrder);
+        await this.persistConnectionStatus(isPaired ? 'connecting' : 'close', eventOrder);
       } else {
         this.logger.info(`Skipping reconnection for status code ${statusCode}`);
         this.sendDataWebhook(Events.STATUS_INSTANCE, {
@@ -705,6 +770,7 @@ export class BaileysStartupService extends ChannelStartupService {
     if (connection === 'open') {
       this.reconnectAttempts = 0;
       this.reconnectCircuit.opened();
+      this.replacedStreak.opened();
       if (!this.client?.user?.id) {
         this.logger.warn('connectionUpdate: connection open but client.user is undefined, skipping');
         return;
@@ -1004,9 +1070,92 @@ export class BaileysStartupService extends ChannelStartupService {
     return this.client;
   }
 
+  public get waitingToReconnect(): boolean {
+    return this.reconnectWaiting === true;
+  }
+
+  public get credentialsUnreadable(): boolean {
+    return this.gaveUpOnCreds === true;
+  }
+
+  private scheduleReconnect(delayMs: number, eventOrder: number, afterFailedConnect = false) {
+    this.reconnectWaiting = true;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = setTimeout(() => void this.runScheduledReconnect(eventOrder, afterFailedConnect), delayMs);
+  }
+
+  public stopReconnecting() {
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+    this.reconnectWaiting = false;
+    this.isDeleting = true;
+  }
+
+  private async instanceRemoved(): Promise<boolean> {
+    try {
+      const row = await this.prismaRepository.instance.findUnique({
+        where: { id: this.instanceId },
+        select: { id: true },
+      });
+      return row === null;
+    } catch {
+      return false;
+    }
+  }
+
+  private async runScheduledReconnect(eventOrder: number, afterFailedConnect: boolean) {
+    this.reconnectTimer = undefined;
+    if (this.isDeleting || this.endSession) return;
+    if (eventOrder !== this.connectionEventOrder) {
+      await this.stopWaitingToReconnect();
+      return;
+    }
+    if (afterFailedConnect && (await this.instanceRemoved())) {
+      this.logger.warn({ message: 'Not reconnecting: instance removed', instanceName: this.instance.name });
+      this.stopReconnecting();
+      return;
+    }
+    if (!this.reconnectWaiting || this.isDeleting || this.endSession) return;
+
+    this.reconnectWaiting = false;
+    try {
+      await this.connectToWhatsapp(this.phoneNumber);
+    } catch (error) {
+      this.retryFailedConnect(error);
+    }
+  }
+
+  private retryFailedConnect(error: unknown): boolean {
+    if (this.isDeleting || this.endSession || this.reconnectTimer || this.gaveUpOnCreds) return false;
+    this.reconnectAttempts++;
+    const delayMs = backoffMs(this.reconnectAttempts);
+    this.logger.warn({
+      message: 'Connect failed, retrying',
+      error: (error as Error)?.message ?? String(error),
+      delayMs,
+      instanceName: this.instance.name,
+    });
+    this.scheduleReconnect(delayMs, this.connectionEventOrder, true);
+    return true;
+  }
+
+  private async stopWaitingToReconnect() {
+    if (!this.reconnectWaiting) return;
+    this.reconnectWaiting = false;
+    if (this.stateConnection.state !== 'connecting') return;
+
+    this.stateConnection = { state: 'close', statusReason: this.stateConnection.statusReason };
+    await this.persistConnectionStatus('close', this.connectionEventOrder);
+    this.sendDataWebhook(Events.CONNECTION_UPDATE, { instance: this.instance.name, ...this.stateConnection });
+  }
+
   public async connectToWhatsapp(number?: string): Promise<WASocket> {
     clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;
+    this.reconnectWaiting = false;
+    this.gaveUpOnCreds = false;
+    this.isDeleting = false;
+    this.endSession = false;
     try {
       this.loadChatwoot();
       this.loadSettings();
@@ -1018,11 +1167,44 @@ export class BaileysStartupService extends ChannelStartupService {
         onMessageReceive: this.messageHandle['messages.upsert'].bind(this),
       });
 
-      return await this.createClient(number);
+      const client = await this.createClient(number);
+      this.corruptCredsReads = 0;
+      return client;
     } catch (error) {
       this.logger.error(error);
+      if (error instanceof AuthStateReadError) {
+        await this.handleAuthStateReadError(error);
+      } else {
+        this.corruptCredsReads = 0;
+      }
       throw new InternalServerErrorException(error?.toString());
     }
+  }
+
+  private async handleAuthStateReadError(error: AuthStateReadError) {
+    this.corruptCredsReads = error.corrupt ? this.corruptCredsReads + 1 : 0;
+
+    if (this.corruptCredsReads < CORRUPT_CREDS_LIMIT) {
+      if (this.retryFailedConnect(error)) {
+        this.stateConnection = { state: 'connecting', statusReason: this.stateConnection?.statusReason };
+      }
+      return;
+    }
+
+    this.corruptCredsReads = 0;
+    this.gaveUpOnCreds = true;
+    this.logger.error({
+      message: 'Not reconnecting: stored credentials cannot be parsed; log out or delete the instance to pair again',
+      instanceName: this.instance.name,
+    });
+    this.stateConnection = { state: 'close', statusReason: this.stateConnection?.statusReason };
+    const eventOrder = ++this.connectionEventOrder;
+    await this.persistConnectionStatus('close', eventOrder);
+    this.sendDataWebhook(Events.CONNECTION_UPDATE, {
+      instance: this.instance.name,
+      ...this.stateConnection,
+      reconnectStopped: 'credentialsUnreadable',
+    });
   }
 
   public async reloadConnection(): Promise<WASocket> {
@@ -1046,7 +1228,9 @@ export class BaileysStartupService extends ChannelStartupService {
       );
       return await this.restartPromise;
     } catch (error) {
-      this.stateConnection = { state: 'close' };
+      if (!this.waitingToReconnect) {
+        this.stateConnection = { state: 'close' };
+      }
       throw error;
     } finally {
       this.restartPromise = undefined;
@@ -1074,8 +1258,17 @@ export class BaileysStartupService extends ChannelStartupService {
       this.sendDataWebhook(Events.CHATS_UPSERT, chatsToInsert);
 
       if (chatsToInsert.length > 0) {
-        if (this.configService.get<Database>('DATABASE').SAVE_DATA.CHATS)
-          await this.prismaRepository.chat.createMany({ data: chatsToInsert, skipDuplicates: true });
+        if (this.configService.get<Database>('DATABASE').SAVE_DATA.CHATS) {
+          const result = await insertManyResilient(chatsToInsert, (data) =>
+            this.prismaRepository.chat.createMany({ data, skipDuplicates: true }),
+          );
+
+          if (result.failed > 0) {
+            this.logger.warn(
+              `chats.upsert: ${result.failed} of ${chatsToInsert.length} chats not saved: ${JSON.stringify(result.reasons)}`,
+            );
+          }
+        }
       }
     },
 
@@ -1132,8 +1325,17 @@ export class BaileysStartupService extends ChannelStartupService {
         if (contactsRaw.length > 0) {
           this.sendDataWebhook(Events.CONTACTS_UPSERT, contactsRaw);
 
-          if (this.configService.get<Database>('DATABASE').SAVE_DATA.CONTACTS)
-            await this.prismaRepository.contact.createMany({ data: contactsRaw, skipDuplicates: true });
+          if (this.configService.get<Database>('DATABASE').SAVE_DATA.CONTACTS) {
+            const result = await insertManyResilient<any>(contactsRaw, (data) =>
+              this.prismaRepository.contact.createMany({ data, skipDuplicates: true }),
+            );
+
+            if (result.failed > 0) {
+              this.logger.warn(
+                `contacts.upsert: ${result.failed} of ${contactsRaw.length} contacts not saved: ${JSON.stringify(result.reasons)}`,
+              );
+            }
+          }
 
           const usersContacts = contactsRaw.filter((c) => c.remoteJid.includes('@s.whatsapp'));
           if (usersContacts) {
@@ -1223,14 +1425,23 @@ export class BaileysStartupService extends ChannelStartupService {
       this.sendDataWebhook(Events.CONTACTS_UPDATE, contactsRaw);
 
       if (this.configService.get<Database>('DATABASE').SAVE_DATA.CONTACTS) {
-        const updateTransactions = contactsRaw.map((contact) =>
-          this.prismaRepository.contact.upsert({
-            where: { remoteJid_instanceId: { remoteJid: contact.remoteJid, instanceId: contact.instanceId } },
-            create: contact,
-            update: contact,
-          }),
+        const result = await insertManyResilient(contactsRaw, (rows) =>
+          this.prismaRepository.$transaction(
+            rows.map((contact) =>
+              this.prismaRepository.contact.upsert({
+                where: { remoteJid_instanceId: { remoteJid: contact.remoteJid, instanceId: contact.instanceId } },
+                create: contact,
+                update: contact,
+              }),
+            ),
+          ),
         );
-        await this.prismaRepository.$transaction(updateTransactions);
+
+        if (result.failed > 0) {
+          this.logger.warn(
+            `contacts.update: ${result.failed} of ${contactsRaw.length} contacts not saved: ${JSON.stringify(result.reasons)}`,
+          );
+        }
       }
 
       //const usersContacts = contactsRaw.filter((c) => c.remoteJid.includes('@s.whatsapp'));
@@ -1361,7 +1572,15 @@ export class BaileysStartupService extends ChannelStartupService {
             return chat;
           });
 
-          await this.prismaRepository.chat.createMany({ data: chatsToCreateMany, skipDuplicates: true });
+          const chatsResult = await insertManyResilient<any>(chatsToCreateMany, (data) =>
+            this.prismaRepository.chat.createMany({ data, skipDuplicates: true }),
+          );
+
+          if (chatsResult.failed > 0) {
+            this.logger.warn(
+              `History sync: ${chatsResult.failed} of ${chatsToCreateMany.length} chats not saved: ${JSON.stringify(chatsResult.reasons)}`,
+            );
+          }
         }
 
         this.historySyncChatCount += chatsRaw.length;
@@ -1387,6 +1606,8 @@ export class BaileysStartupService extends ChannelStartupService {
         if (chatwootImport.getRepositoryMessagesCache(instance) === null) {
           chatwootImport.setRepositoryMessagesCache(instance, messagesRepository);
         }
+
+        const skippedMessages: CountsByReason = {};
 
         for (const m of messages) {
           if (!m.message || !m.key || !m.messageTimestamp) {
@@ -1416,13 +1637,37 @@ export class BaileysStartupService extends ChannelStartupService {
             }
           }
 
-          messagesRaw.push(this.prepareMessage(m));
+          const messageRaw = this.prepareMessage(m);
+          const missingColumns = missingMessageColumns(messageRaw);
+
+          if (missingColumns.length > 0) {
+            countReason(skippedMessages, `${missingColumns.join(',')} missing [${topLevelMessageKeys(m.message)}]`);
+            continue;
+          }
+
+          messagesRaw.push(messageRaw);
+        }
+
+        const skippedCount = Object.values(skippedMessages).reduce((total, count) => total + count, 0);
+
+        if (skippedCount > 0) {
+          this.logger.warn(
+            `History sync: skipped ${skippedCount} of ${messages.length} messages that cannot be stored: ${JSON.stringify(skippedMessages)}`,
+          );
         }
 
         this.historySyncMessageCount += messagesRaw.length;
 
         if (this.configService.get<Database>('DATABASE').SAVE_DATA.HISTORIC) {
-          await this.prismaRepository.message.createMany({ data: messagesRaw, skipDuplicates: true });
+          const messagesResult = await insertManyResilient(messagesRaw, (data) =>
+            this.prismaRepository.message.createMany({ data, skipDuplicates: true }),
+          );
+
+          if (messagesResult.failed > 0) {
+            this.logger.warn(
+              `History sync: ${messagesResult.failed} of ${messagesRaw.length} messages not saved: ${JSON.stringify(messagesResult.reasons)}`,
+            );
+          }
         }
 
         this.sendDataWebhook(Events.MESSAGES_SET, [...messagesRaw], true, undefined, {
@@ -1744,7 +1989,25 @@ export class BaileysStartupService extends ChannelStartupService {
           if (this.configService.get<Database>('DATABASE').SAVE_DATA.NEW_MESSAGE) {
             // eslint-disable-next-line @typescript-eslint/no-unused-vars
             const { pollUpdates, ...messageData } = messageRaw as any;
-            const msg = await this.prismaRepository.message.create({ data: messageData });
+            const missingColumns = missingMessageColumns(messageData);
+
+            if (missingColumns.length > 0) {
+              this.logger.warn(
+                `messages.upsert: message not saved, ${missingColumns.join(',')} missing [${topLevelMessageKeys(received.message)}]`,
+              );
+              continue;
+            }
+
+            let msg: Message;
+
+            try {
+              msg = await this.prismaRepository.message.create({ data: messageData });
+            } catch (error) {
+              this.logger.warn(
+                `messages.upsert: message not saved, ${describePersistError(error)} [${topLevelMessageKeys(received.message)}]`,
+              );
+              continue;
+            }
 
             const { remoteJid } = received.key;
             const timestamp = msg.messageTimestamp;
@@ -2906,7 +3169,7 @@ export class BaileysStartupService extends ChannelStartupService {
         const msg = m?.message ? m : ((await this.getMessage(m.key, true)) as WAMessage);
 
         if (msg) {
-          quoted = msg;
+          quoted = quoteInChat(msg, sender);
         }
       }
 
@@ -3799,6 +4062,7 @@ export class BaileysStartupService extends ChannelStartupService {
         ffmpeg.setFfmpegPath(ffmpegPath.path);
 
         let command = ffmpeg(inputAudioStream);
+        command.on('error', (error) => reject(error));
 
         if (isLpcm) {
           this.logger.verbose('Detected LPCM input – applying raw PCM settings');
@@ -4698,6 +4962,26 @@ export class BaileysStartupService extends ChannelStartupService {
     }
 
     return onWhatsapp;
+  }
+
+  public async findLidPhones(data: FindLidPhonesDto) {
+    const lidMapping = this.client?.signalRepository?.lidMapping;
+    if (!lidMapping) {
+      throw new BadRequestException('The instance has no WhatsApp session yet. Connect it and try again.');
+    }
+
+    const pairs = (await lidMapping.getPNsForLIDs(data.lids)) ?? [];
+    const pnByLid = new Map(pairs.map(({ lid, pn }) => [lid, pn]));
+    const phones: Record<string, string | null> = {};
+    for (const lid of data.lids) {
+      const pn = pnByLid.get(lid);
+      phones[lid] = pn ? jidNormalizedUser(pn) : null;
+    }
+
+    const found = Object.values(phones).filter(Boolean).length;
+    this.logger.info(`findLidPhones: ${found} of ${data.lids.length} LIDs have a phone`);
+
+    return { phones };
   }
 
   public async markMessageAsRead(data: ReadMessageDto) {
@@ -5965,6 +6249,9 @@ export class BaileysStartupService extends ChannelStartupService {
     const keyAny = message.key as any;
 
     const content = unwrapEphemeral(message.message);
+    const contentType = getContentType(content);
+    const contentNode = contentType ? (content?.[contentType] as any) : undefined;
+    const outerContextInfo = content !== message.message ? message.message?.messageContextInfo : undefined;
 
     const messageRaw: any = {
       key: {
@@ -5977,15 +6264,20 @@ export class BaileysStartupService extends ChannelStartupService {
         (message.key.fromMe
           ? 'Você'
           : message?.participant || (message.key?.participant ? message.key.participant.split('@')[0] : null)),
-      message: this.deserializeMessageBuffers({ ...content }),
-      messageType: getContentType(content),
+      message: this.deserializeMessageBuffers({
+        ...content,
+        ...(!content?.messageContextInfo && outerContextInfo ? { messageContextInfo: outerContextInfo } : {}),
+      }),
+      messageType: contentType,
       messageTimestamp: Long.isLong(message.messageTimestamp)
         ? message.messageTimestamp.toNumber()
         : (message.messageTimestamp as number),
       source: getDevice(keyAny.id),
       instanceId: this.instanceId,
       status: status[message.status],
-      contextInfo: this.deserializeMessageBuffers(content?.messageContextInfo ?? message.message?.messageContextInfo),
+      contextInfo: this.deserializeMessageBuffers(
+        contentNode?.contextInfo ?? content?.messageContextInfo ?? message.message?.messageContextInfo,
+      ),
     };
 
     if (!messageRaw.status && message.key.fromMe === false) {

@@ -5,6 +5,7 @@ import {
   API_PORT,
   API_URL,
   CORS_ALLOWED_ORIGIN,
+  DATABASE_CLIENT,
   DATABASE_URI,
   GLOBAL_API_KEY,
   LICENSE_API_KEY,
@@ -61,7 +62,7 @@ export default async function setup() {
 
   execSync('npm run db:deploy', { cwd: ROOT, env, stdio: 'inherit' });
 
-  const db = new Client({ connectionString: DATABASE_URI });
+  const db = new Client(DATABASE_CLIENT);
   await db.connect();
   try {
     await db.query(

@@ -20,6 +20,22 @@ export function postgresSchemaFrom(connectionString: string): string | undefined
   }
 }
 
+function searchPathOption(schema: string): string {
+  const identifier = /^[a-z_][a-z0-9_]*$/.test(schema) ? schema : `"${schema.replace(/"/g, '""')}"`;
+  return `-c search_path=${identifier.replace(/[\\\s]/g, (character) => `\\${character}`)}`;
+}
+
+/**
+ * Pool settings that make raw SQL use the schema of the URI, which the adapter applies only to model queries.
+ */
+export function postgresPoolConfig(connectionString: string): { connectionString: string; options?: string } {
+  const schema = postgresSchemaFrom(connectionString);
+  if (!schema || schema === 'public' || new URL(connectionString).searchParams.has('options')) {
+    return { connectionString };
+  }
+  return { connectionString, options: searchPathOption(schema) };
+}
+
 // Prisma 7 exige driver adapter. Seleciona o adapter conforme DATABASE_PROVIDER.
 function createPrismaAdapter(connectionString: string) {
   const provider = process.env.DATABASE_PROVIDER ?? 'postgresql';
@@ -28,7 +44,8 @@ function createPrismaAdapter(connectionString: string) {
   }
   // postgresql e psql_bouncer usam o adapter do Postgres
   const schema = postgresSchemaFrom(connectionString);
-  return new PrismaPg(connectionString, schema ? { schema } : undefined);
+  const pool = provider === 'postgresql' ? postgresPoolConfig(connectionString) : connectionString;
+  return new PrismaPg(pool, schema ? { schema } : undefined);
 }
 
 export class PrismaRepository extends PrismaClient {

@@ -28,16 +28,20 @@ export class RedisCache implements ICache {
 
   async hGet(key: string, field: string) {
     try {
-      const data = (await this.client.hGet(this.buildKey(key), field)) as string;
-
-      if (data) {
-        return JSON.parse(data, BufferJSON.reviver);
-      }
-
-      return null;
+      return await this.hGetStrict(key, field);
     } catch (error) {
       this.logger.error(error);
     }
+  }
+
+  async hGetStrict(key: string, field: string) {
+    const data = (await this.client.hGet(this.buildKey(key), field)) as string;
+
+    if (data) {
+      return JSON.parse(data, BufferJSON.reviver);
+    }
+
+    return null;
   }
 
   async hFields(key: string, prefix: string) {

@@ -409,6 +409,7 @@ describe('BaileysStartupService contract', () => {
 
     const pair = () => {
       service.instance.authState.state.creds.me = { id: socket.user.id };
+      service.instance.authState.state.creds.account = { details: new Uint8Array([1]) };
     };
 
     it('reconnects a paired session after a dropped connection (408), backing off on the next attempt', async () => {
@@ -447,7 +448,7 @@ describe('BaileysStartupService contract', () => {
       expect(reconnect).toHaveBeenCalledTimes(1);
     });
 
-    it('stores the instance as closed while it waits to reconnect', async () => {
+    it('stores a paired instance as connecting while it waits to reconnect, so a restart brings it back', async () => {
       pair();
       vi.spyOn(service, 'connectToWhatsapp').mockResolvedValue(socket);
       prismaRef.current.instance.update.mockClear();
@@ -455,7 +456,7 @@ describe('BaileysStartupService contract', () => {
       await close(408);
       await vi.waitFor(() =>
         expect(prismaRef.current.instance.update).toHaveBeenCalledWith(
-          expect.objectContaining({ data: expect.objectContaining({ connectionStatus: 'close' }) }),
+          expect.objectContaining({ data: expect.objectContaining({ connectionStatus: 'connecting' }) }),
         ),
       );
     });
@@ -525,13 +526,21 @@ describe('BaileysStartupService contract', () => {
       expect(reconnect).not.toHaveBeenCalled();
     });
 
-    it('does not reconnect when another client replaced the session (440)', async () => {
+    it('reconnects when another client replaced the session (440), then stays closed keeping the session', async () => {
+      pair();
+      const logout = vi.spyOn(service.eventEmitter, 'emit');
       const reconnect = vi.spyOn(service, 'connectToWhatsapp').mockResolvedValue(socket);
 
+      for (let replaced = 1; replaced <= 4; replaced++) {
+        await close(440);
+        vi.advanceTimersByTime(60_000);
+        expect(reconnect).toHaveBeenCalledTimes(replaced);
+      }
       await close(440);
       vi.advanceTimersByTime(60_000);
 
-      expect(reconnect).not.toHaveBeenCalled();
+      expect(reconnect).toHaveBeenCalledTimes(4);
+      expect(logout).not.toHaveBeenCalledWith('logout.instance', expect.anything(), expect.anything());
       expect(emitMock).toHaveBeenCalledWith(
         expect.objectContaining({
           event: 'status.instance',
@@ -862,10 +871,7 @@ describe('BaileysStartupService contract', () => {
     });
   });
 
-  // Known bug: prepareMessage() flattens extendedTextMessage into `conversation` and deletes it,
-  // so the reply's contextInfo (quotedMessage) never reaches the payload. it.fails keeps the
-  // gap visible without failing CI; it must become a plain `it` when the payload is fixed.
-  it.fails('keeps the quoted message of a reply in the emitted payload', async () => {
+  it('keeps the quoted message of a reply in the emitted payload', async () => {
     const key = { id: 'IN-2', remoteJid: '5511999999999@s.whatsapp.net', fromMe: false };
     await socket.emitEvents({
       'messages.upsert': {

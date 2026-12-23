@@ -4,6 +4,7 @@ import { CacheConf, configService } from '@config/env.config';
 import { Logger } from '@config/logger.config';
 import { INSTANCE_DIR } from '@config/path.config';
 import { decodeFileId, idsOfType } from '@utils/auth-state-key-ids';
+import { AuthStateReadError } from '@utils/auth-state-read-error';
 import { AuthenticationState, BufferJSON, initAuthCreds, SignalDataTypeMap, WAProto as proto } from 'baileys';
 import fs from 'fs/promises';
 import path from 'path';
@@ -26,21 +27,29 @@ export async function keyExists(sessionId: string): Promise<any> {
   }
 }
 
-export async function saveKey(sessionId: string, keyJson: any): Promise<any> {
-  const exists = await keyExists(sessionId);
+const pendingCredsWrites = new Map<string, Promise<unknown>>();
+
+/** Writes the creds of a session after its earlier writes, so an older snapshot never lands after a newer one. */
+export function saveKey(sessionId: string, keyJson: any): Promise<any> {
+  const write = (pendingCredsWrites.get(sessionId) ?? Promise.resolve()).then(() => upsertCreds(sessionId, keyJson));
+  pendingCredsWrites.set(sessionId, write);
+  void write.then(() => {
+    if (pendingCredsWrites.get(sessionId) === write) pendingCredsWrites.delete(sessionId);
+  });
+
+  return write;
+}
+
+async function upsertCreds(sessionId: string, keyJson: any): Promise<any> {
+  const creds = JSON.stringify(keyJson);
   try {
-    if (!exists)
-      return await prismaRepository.session.create({
-        data: {
-          sessionId: sessionId,
-          creds: JSON.stringify(keyJson),
-        },
-      });
-    await prismaRepository.session.update({
+    return await prismaRepository.session.upsert({
       where: { sessionId: sessionId },
-      data: { creds: JSON.stringify(keyJson) },
+      create: { sessionId: sessionId, creds },
+      update: { creds },
     });
-  } catch {
+  } catch (error) {
+    logger.error({ action: 'session.save', sessionId, error: (error as Error)?.message ?? String(error) });
     return null;
   }
 }
@@ -53,6 +62,22 @@ export async function getAuthKey(sessionId: string): Promise<any> {
     return JSON.parse(auth?.creds);
   } catch {
     return null;
+  }
+}
+
+async function readStoredCreds(sessionId: string): Promise<any> {
+  let row: { creds: string | null } | null;
+  try {
+    row = await prismaRepository.session.findUnique({ where: { sessionId: sessionId } });
+  } catch (error) {
+    throw new AuthStateReadError('creds', error);
+  }
+  if (!row) return null;
+
+  try {
+    return JSON.parse(JSON.parse(row.creds), BufferJSON.reviver);
+  } catch (error) {
+    throw new AuthStateReadError('creds', error);
   }
 }
 
@@ -178,7 +203,7 @@ export default async function useMultiFileAuthStatePrisma(
     return idsOfType(type, names).map((id) => decodeFileId(type, id));
   }
 
-  let creds = await readData('creds');
+  let creds = await readStoredCreds(sessionId);
   if (!creds) {
     creds = initAuthCreds();
     await writeData(creds, 'creds');
