@@ -28,20 +28,15 @@ export async function keyExists(sessionId: string): Promise<any> {
 }
 
 export async function saveKey(sessionId: string, keyJson: any): Promise<any> {
-  const exists = await keyExists(sessionId);
+  const creds = JSON.stringify(keyJson);
   try {
-    if (!exists)
-      return await prismaRepository.session.create({
-        data: {
-          sessionId: sessionId,
-          creds: JSON.stringify(keyJson),
-        },
-      });
-    await prismaRepository.session.update({
+    return await prismaRepository.session.upsert({
       where: { sessionId: sessionId },
-      data: { creds: JSON.stringify(keyJson) },
+      create: { sessionId: sessionId, creds },
+      update: { creds },
     });
-  } catch {
+  } catch (error) {
+    logger.error({ action: 'session.save', sessionId, error: (error as Error)?.message ?? String(error) });
     return null;
   }
 }

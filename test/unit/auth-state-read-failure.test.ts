@@ -79,7 +79,19 @@ describe('Prisma auth state', () => {
     const { state } = await useMultiFileAuthStatePrisma('new', new CacheService(undefined));
 
     expect(state.creds.me).toBeUndefined();
-    expect(session.create).toHaveBeenCalledTimes(1);
+    expect(session.upsert).toHaveBeenCalledTimes(1);
+  });
+
+  it('saves the credentials even when checking for the Session row fails', async () => {
+    session.findUnique.mockResolvedValueOnce(storedRow(pairedCreds()));
+    const { saveCreds } = await useMultiFileAuthStatePrisma('save', new CacheService(undefined));
+    session.findUnique.mockRejectedValue(new Error('Connection terminated unexpectedly'));
+
+    await saveCreds();
+
+    expect(session.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { sessionId: 'save' }, update: { creds: expect.any(String) } }),
+    );
   });
 });
 
