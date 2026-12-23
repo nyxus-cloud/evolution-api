@@ -12,6 +12,9 @@ Branch `nyxus/2.4.0` is upstream `main` at `43079e42` (2.4.0: `2.4.0-rc3` plus t
 | `fix(whatsapp): keep the session on 440 and 402 and reconnect paired numbers after a restart` and `fix(whatsapp): a paired number waiting to reconnect reads connecting` | 2.4.0 logs out (removes the session, new QR code needed) on 440 and 402, leaves a paired number closed when its first connection after a restart fails, and reports a reconnecting number as `close`. See below | none |
 | `fix(whatsapp): store connecting while a paired number waits to reconnect` | A restart during an outage left a reconnecting number stored as `close`, so boot never connected it again; a reconnect that failed to start left it waiting forever. See below | none |
 | `fix(auth): fail the connection when stored credentials cannot be read` | 2.4.0 turns a failed read of the creds (Postgres, Redis or the file provider) into fresh creds that later overwrite the real session, so a database blip during a reconnect logs the number out. See below | none |
+| `fix(whatsapp): never reconnect a removed or logged-out number` | A number deleted while a retry was scheduled kept reconnecting after removal. See below | none |
+| `fix(auth): close a number whose stored credentials cannot be parsed` | Without it, a corrupt `Session` row kept a number in a silent `connecting` forever, and logout could not clear it. See below | none |
+| `fix(auth): save the credentials without a separate existence check` | `saveKey` dropped a creds write when its existence check failed. See below | none |
 | `fix(whatsapp): stop the history fallback on database errors and insert in chunks` | Part of the history batch fix above | none |
 | `fix(whatsapp): keep the messageContextInfo beside a disappearing message` | Unwrapping `ephemeralMessage` dropped the outer `messageContextInfo` (`messageSecret`, needed to decrypt poll votes and edits) | none |
 | `fix(docker): stop printing the database URL` | `deploy_database.sh` and `generate_database.sh` echoed `DATABASE_URL`, password included, into the container log | none |
@@ -39,7 +42,11 @@ Branch `nyxus/2.4.0` is upstream `main` at `43079e42` (2.4.0: `2.4.0-rc3` plus t
 - Bulk inserts (history messages and chats, `chats.upsert`, `contacts.upsert`, `contacts.update`) always go in chunks of 500 rows, each a single statement (well under Postgres's 32,767 bind values, so Prisma never splits it). A chunk that fails because of a row is retried row by row; only the failing rows are lost, logged as `... N of M ... not saved: {"<error class> <code> (<field>)": N}`, never content. `Message` has no unique key, so this is what keeps the fallback from inserting a row twice.
 - Errors that are not about a row fail the batch: `P1xxx`, `P2021`, `P2022`, `P2024`, `P2028`, `P2034`, `P2037`, a `DriverAdapterError` whose SQLSTATE class is `08`, `40`, `53`, `55`, `57`, `58` or `XX` (connection, deadlock, resources, timeout, shutdown), and a plain `Error` with no code (pg-pool).
 - In `messages.upsert` a message that cannot be stored is skipped (no webhook, as before) and the next message goes on.
-- Tests: `test/unit/message-persistence.test.ts`; the Postgres cases are in `test/integration/history-batch.integration.test.ts` (`npm run test:integration`).
+- Tests: `test/unit/message-persistence.test.ts`; the Postgres cases are in `test/integration/history-batch.integration.test.ts`.
+
+## Integration tests
+
+`npm run test:integration` deploys the migrations, starts `dist/main.js` (run `npm run build` first) on port 38080, and needs a throwaway Postgres and Redis. Pass them on the command line, never in a file: `DATABASE_CONNECTION_URI='postgresql://…/<scratch db>?schema=public' CACHE_REDIS_URI='redis://localhost:6379/<free db>' npm run test:integration`. Run it before every tag; the fork has no CI tests.
 
 ## Reconnection
 
@@ -59,12 +66,15 @@ Branch `nyxus/2.4.0` is upstream `main` at `43079e42` (2.4.0: `2.4.0-rc3` plus t
 - One log line per close: `Connection closed, evaluating reconnection` with `statusCode`, `action` (`reconnect`/`stop`/`logout`), `paired`, `replacedInARow`, `delayMs`.
 - A scheduled reconnect that fails to start is retried with the same backoff (3 s doubling to 60 s, with no attempt limit), still reading `connecting`. One dropped because a newer connection event superseded it falls back to `close`, stored and sent as `CONNECTION_UPDATE`.
 - `/instance/connect` on a number waiting to reconnect connects it now instead of returning the QR code.
+- `remove.instance`, `logout.instance` and `logoutInstance` cancel any scheduled reconnect or retry for good (`stopReconnecting`). A retry after a failed connect first checks that the `Instance` row still exists, and stops if it is gone; if the check itself fails, it retries anyway.
+- A `restartConnection` that fails while a retry is scheduled keeps reading `connecting`.
 - Tests: `test/unit/baileys-reconnect-nyxus.test.ts`, `test/unit/instance-connect-waiting.test.ts`.
 
 ## Stored credentials
 
 - If reading `creds` fails (Prisma `Session` row, Redis `hGetStrict`, or the file provider with a status other than 404), the auth-state loader throws `AuthStateReadError`, writes nothing, and the connection attempt is retried with the backoff above. Only a missing session (no row, no Redis field, provider 404) starts with fresh creds.
-- A `Session` row that cannot be parsed also throws, and keeps throwing until the number is logged out or the row is fixed.
+- A `Session` row that cannot be parsed (`AuthStateReadError.corrupt`, a `SyntaxError` cause) also throws. After 5 consecutive such connects (`CORRUPT_CREDS_LIMIT`), the number stops retrying: `connectionStatus: close` is stored and `CONNECTION_UPDATE` is sent with `state: close` and `reconnectStopped: credentialsUnreadable`. The row is left as it is. `/instance/logout` on that closed number logs it out anyway (instead of answering "already disconnected") and deletes the row, so the next connect shows a QR code; deleting the instance also works.
+- Creds are written with one `upsert`; a failed write is logged as an error (`session.save`).
 - Boot registers an instance before connecting it and logs a failed first connect, so the instance stays reachable and retries.
 - Tests: `test/unit/auth-state-read-failure.test.ts`, `test/unit/boot-register-instance.test.ts`.
 
