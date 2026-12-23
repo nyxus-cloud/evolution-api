@@ -6,6 +6,7 @@ const NON_ROW_ERROR_NAMES = new Set([
   'PrismaClientUnknownEngineError',
 ]);
 const NON_ROW_ERROR_CODES = new Set(['P2021', 'P2022', 'P2024', 'P2028', 'P2034', 'P2037']);
+const NON_ROW_SQLSTATE_CLASSES = new Set(['08', '40', '53', '55', '57', '58', 'XX']);
 
 export type CountsByReason = Record<string, number>;
 
@@ -64,10 +65,18 @@ function errorField(error: any): string | undefined {
   return matches.length > 0 ? matches[matches.length - 1][1] : undefined;
 }
 
+function sqlState(error: any): string | undefined {
+  const cause = error?.cause;
+  const state = cause?.originalCode ?? cause?.code;
+
+  return typeof state === 'string' && /^[0-9A-Z]{5}$/.test(state) ? state : undefined;
+}
+
 /** Error class, code and field of a failed write. Never the message text, which can echo the row's content. */
 export function describePersistError(error: unknown): string {
   const err = error as any;
-  const code = typeof err?.code === 'string' && /^\w+$/.test(err.code) ? ` ${err.code}` : '';
+  const ownCode = typeof err?.code === 'string' && /^\w+$/.test(err.code) ? err.code : sqlState(err);
+  const code = ownCode ? ` ${ownCode}` : '';
   const field = errorField(err);
 
   return `${errorName(err)}${code}${field ? ` (${field})` : ''}`;
@@ -77,8 +86,12 @@ function isRowError(error: any): boolean {
   if (NON_ROW_ERROR_NAMES.has(errorName(error))) return false;
 
   const code = typeof error?.code === 'string' ? error.code : '';
+  if (code.startsWith('P1') || NON_ROW_ERROR_CODES.has(code)) return false;
 
-  return !code.startsWith('P1') && !NON_ROW_ERROR_CODES.has(code);
+  const state = sqlState(error);
+  if (state && NON_ROW_SQLSTATE_CLASSES.has(state.slice(0, 2))) return false;
+
+  return !(error instanceof Error && error.name === 'Error' && !code && !state);
 }
 
 function chunk<T>(rows: T[], size: number): T[][] {
@@ -90,8 +103,9 @@ function chunk<T>(rows: T[], size: number): T[][] {
 }
 
 /**
- * Inserts all rows at once and, if that fails because of some row, retries in chunks and then row by row,
- * so only the failing rows are lost. Errors unrelated to the rows (connection, pool) are rethrown.
+ * Inserts the rows in chunks small enough to be one statement each, and retries a chunk that fails because
+ * of some row row by row, so only the failing rows are lost and no row is inserted twice. Errors unrelated
+ * to the rows (connection, pool, timeouts, deadlocks) are rethrown.
  */
 export async function insertManyResilient<T>(
   rows: T[],
@@ -100,25 +114,12 @@ export async function insertManyResilient<T>(
 ): Promise<ResilientInsertResult> {
   const result: ResilientInsertResult = { failed: 0, reasons: {} };
 
-  if (rows.length === 0) return result;
-
-  try {
-    await insert(rows);
-    return result;
-  } catch (error) {
-    if (!isRowError(error)) throw error;
-  }
-
-  const chunks = rows.length > chunkSize ? chunk(rows, chunkSize) : [rows];
-
-  for (const part of chunks) {
-    if (chunks.length > 1) {
-      try {
-        await insert(part);
-        continue;
-      } catch (error) {
-        if (!isRowError(error)) throw error;
-      }
+  for (const part of chunk(rows, chunkSize)) {
+    try {
+      await insert(part);
+      continue;
+    } catch (error) {
+      if (!isRowError(error)) throw error;
     }
 
     for (const row of part) {
