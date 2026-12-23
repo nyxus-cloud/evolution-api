@@ -44,3 +44,30 @@ describe('InstanceController.connectToWhatsapp', () => {
     expect(instance.connectToWhatsapp).not.toHaveBeenCalled();
   });
 });
+
+describe('InstanceController.logout', () => {
+  it('logs out a closed number whose stored credentials cannot be parsed, so it can pair again', async () => {
+    const instance = {
+      connectionStatus: { state: 'close' },
+      credentialsUnreadable: true,
+      logoutInstance: vi.fn(async () => undefined),
+    };
+
+    await controllerWith(instance).logout({ instanceName: 'waiting' });
+
+    expect(instance.logoutInstance).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers that a closed number is already disconnected', async () => {
+    const instance = {
+      connectionStatus: { state: 'close' },
+      credentialsUnreadable: false,
+      logoutInstance: vi.fn(async () => undefined),
+    };
+
+    const result = await controllerWith(instance).logout({ instanceName: 'waiting' });
+
+    expect(result.response.message).toBe('Instance was already disconnected');
+    expect(instance.logoutInstance).not.toHaveBeenCalled();
+  });
+});

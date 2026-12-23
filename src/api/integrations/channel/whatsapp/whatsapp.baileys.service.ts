@@ -1073,6 +1073,10 @@ export class BaileysStartupService extends ChannelStartupService {
     return this.reconnectWaiting === true;
   }
 
+  public get credentialsUnreadable(): boolean {
+    return this.gaveUpOnCreds === true;
+  }
+
   private scheduleReconnect(delayMs: number, eventOrder: number, afterFailedConnect = false) {
     this.reconnectWaiting = true;
     clearTimeout(this.reconnectTimer);

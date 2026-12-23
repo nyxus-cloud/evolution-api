@@ -460,6 +460,7 @@ describe('BaileysStartupService close handling', () => {
     );
     expect(service.clearStoredCredentials).not.toHaveBeenCalled();
     expect(service.prismaRepository.session.delete).not.toHaveBeenCalled();
+    expect(service.credentialsUnreadable).toBe(true);
   });
 
   it('keeps retrying stored credentials that cannot be read while the store is down', async () => {

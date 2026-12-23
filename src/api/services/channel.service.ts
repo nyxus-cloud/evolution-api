@@ -27,6 +27,10 @@ export class ChannelStartupService {
     return false;
   }
 
+  public get credentialsUnreadable(): boolean {
+    return false;
+  }
+
   /** Cancels any scheduled reconnect for good: the instance is being removed or logged out. */
   public stopReconnecting(): void {}
 

@@ -471,7 +471,7 @@ export class InstanceController {
 
     // Idempotente: se já está desconectada, retorna sucesso silenciosamente.
     // Evita falhar o fluxo de delete do painel, que sempre chama logout antes do delete.
-    if (instance.state === 'close') {
+    if (instance.state === 'close' && !this.waMonitor.waInstances[instanceName]?.credentialsUnreadable) {
       return { status: 'SUCCESS', error: false, response: { message: 'Instance was already disconnected' } };
     }
 
