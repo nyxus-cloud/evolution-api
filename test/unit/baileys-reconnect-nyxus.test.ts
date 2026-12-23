@@ -406,6 +406,17 @@ describe('BaileysStartupService close handling', () => {
     expect(service.waitingToReconnect).toBe(false);
   });
 
+  it('retries a manual connect after a logout when its stored credentials cannot be read', async () => {
+    const service = failingConnect();
+    service.stopReconnecting();
+
+    await expect(service.connectToWhatsapp()).rejects.toBeDefined();
+    expect(service.waitingToReconnect).toBe(true);
+    await vi.advanceTimersByTimeAsync(3_000);
+
+    expect(service.createClient).toHaveBeenCalledTimes(2);
+  });
+
   it('still retries when it cannot tell whether the instance exists', async () => {
     const service = failingConnect();
     service.prismaRepository.instance.findUnique.mockRejectedValue(new Error('Connection terminated'));

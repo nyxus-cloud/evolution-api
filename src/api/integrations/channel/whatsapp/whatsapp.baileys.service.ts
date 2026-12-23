@@ -1153,6 +1153,8 @@ export class BaileysStartupService extends ChannelStartupService {
     this.reconnectTimer = undefined;
     this.reconnectWaiting = false;
     this.gaveUpOnCreds = false;
+    this.isDeleting = false;
+    this.endSession = false;
     try {
       this.loadChatwoot();
       this.loadSettings();
