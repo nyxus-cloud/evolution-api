@@ -27,6 +27,9 @@ export class ChannelStartupService {
     return false;
   }
 
+  /** Cancels any scheduled reconnect for good: the instance is being removed or logged out. */
+  public stopReconnecting(): void {}
+
   constructor(
     public readonly configService: ConfigService,
     public readonly eventEmitter: EventEmitter2,

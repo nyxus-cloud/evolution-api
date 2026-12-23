@@ -353,6 +353,7 @@ export class BaileysStartupService extends ChannelStartupService {
 
   public async logoutInstance() {
     // Mark instance as deleting to prevent reconnection attempts.
+    this.stopReconnecting();
     this.isDeleting = true;
     this.endSession = true;
     const eventOrder = ++this.connectionEventOrder;
@@ -1050,19 +1051,44 @@ export class BaileysStartupService extends ChannelStartupService {
     return this.reconnectWaiting === true;
   }
 
-  private scheduleReconnect(delayMs: number, eventOrder: number) {
+  private scheduleReconnect(delayMs: number, eventOrder: number, afterFailedConnect = false) {
     this.reconnectWaiting = true;
     clearTimeout(this.reconnectTimer);
-    this.reconnectTimer = setTimeout(() => void this.runScheduledReconnect(eventOrder), delayMs);
+    this.reconnectTimer = setTimeout(() => void this.runScheduledReconnect(eventOrder, afterFailedConnect), delayMs);
   }
 
-  private async runScheduledReconnect(eventOrder: number) {
+  public stopReconnecting() {
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+    this.reconnectWaiting = false;
+    this.isDeleting = true;
+  }
+
+  private async instanceRemoved(): Promise<boolean> {
+    try {
+      const row = await this.prismaRepository.instance.findUnique({
+        where: { id: this.instanceId },
+        select: { id: true },
+      });
+      return row === null;
+    } catch {
+      return false;
+    }
+  }
+
+  private async runScheduledReconnect(eventOrder: number, afterFailedConnect: boolean) {
     this.reconnectTimer = undefined;
     if (this.isDeleting || this.endSession) return;
     if (eventOrder !== this.connectionEventOrder) {
       await this.stopWaitingToReconnect();
       return;
     }
+    if (afterFailedConnect && (await this.instanceRemoved())) {
+      this.logger.warn({ message: 'Not reconnecting: instance removed', instanceName: this.instance.name });
+      this.stopReconnecting();
+      return;
+    }
+    if (!this.reconnectWaiting || this.isDeleting || this.endSession) return;
 
     this.reconnectWaiting = false;
     try {
@@ -1072,8 +1098,8 @@ export class BaileysStartupService extends ChannelStartupService {
     }
   }
 
-  private retryFailedConnect(error: unknown) {
-    if (this.isDeleting || this.endSession || this.reconnectTimer) return;
+  private retryFailedConnect(error: unknown): boolean {
+    if (this.isDeleting || this.endSession || this.reconnectTimer) return false;
     this.reconnectAttempts++;
     const delayMs = backoffMs(this.reconnectAttempts);
     this.logger.warn({
@@ -1082,7 +1108,8 @@ export class BaileysStartupService extends ChannelStartupService {
       delayMs,
       instanceName: this.instance.name,
     });
-    this.scheduleReconnect(delayMs, this.connectionEventOrder);
+    this.scheduleReconnect(delayMs, this.connectionEventOrder, true);
+    return true;
   }
 
   private async stopWaitingToReconnect() {
@@ -1113,9 +1140,8 @@ export class BaileysStartupService extends ChannelStartupService {
       return await this.createClient(number);
     } catch (error) {
       this.logger.error(error);
-      if (error instanceof AuthStateReadError) {
+      if (error instanceof AuthStateReadError && this.retryFailedConnect(error)) {
         this.stateConnection = { state: 'connecting', statusReason: this.stateConnection?.statusReason };
-        this.retryFailedConnect(error);
       }
       throw new InternalServerErrorException(error?.toString());
     }
@@ -1142,7 +1168,9 @@ export class BaileysStartupService extends ChannelStartupService {
       );
       return await this.restartPromise;
     } catch (error) {
-      this.stateConnection = { state: 'close' };
+      if (!this.waitingToReconnect) {
+        this.stateConnection = { state: 'close' };
+      }
       throw error;
     } finally {
       this.restartPromise = undefined;

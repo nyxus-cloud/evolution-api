@@ -422,6 +422,8 @@ export class WAMonitoringService {
 
   private removeInstance() {
     this.eventEmitter.on('remove.instance', async (instanceName: string) => {
+      this.waInstances[instanceName]?.stopReconnecting?.();
+
       try {
         await this.waInstances[instanceName]?.sendDataWebhook(Events.REMOVE_INSTANCE, null);
       } catch (error) {
@@ -449,6 +451,8 @@ export class WAMonitoringService {
       this.logger.warn(`Instance "${instanceName}" - REMOVED`);
     });
     this.eventEmitter.on('logout.instance', async (instanceName: string) => {
+      this.waInstances[instanceName]?.stopReconnecting?.();
+
       try {
         await this.waInstances[instanceName]?.sendDataWebhook(Events.LOGOUT_INSTANCE, null);
 

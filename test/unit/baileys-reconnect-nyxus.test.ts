@@ -148,9 +148,27 @@ describe('BaileysStartupService close handling', () => {
       _lastStream515At: 0,
       isDeleting: false,
       endSession: false,
+      prismaRepository: {
+        instance: { findUnique: vi.fn(async () => ({ id: 'instance-id' })) },
+        session: { findFirst: vi.fn(async () => ({ sessionId: 'instance-id' })), delete: vi.fn(async () => ({})) },
+      },
     });
     return service;
   }
+
+  const withRealConnect = (service: any, createClient: ReturnType<typeof vi.fn>) => {
+    delete service.connectToWhatsapp;
+    Object.assign(service, {
+      loadChatwoot: vi.fn(),
+      loadSettings: vi.fn(),
+      loadWebhook: vi.fn(),
+      loadProxy: vi.fn(),
+      messageProcessor: { mount: vi.fn() },
+      messageHandle: { 'messages.upsert': vi.fn() },
+      createClient,
+    });
+    return service;
+  };
 
   const close = (service: any, statusCode: number) =>
     service.connectionUpdate({
@@ -336,5 +354,82 @@ describe('BaileysStartupService close handling', () => {
 
     expect(service.connectToWhatsapp).not.toHaveBeenCalled();
     expect(loggedOut(service)).toBe(true);
+  });
+
+  it('never reconnects a number removed while it waits to reconnect', async () => {
+    const service = fakeService({ creds: pairedCreds, wuid: ownJid });
+
+    await close(service, 428);
+    service.stopReconnecting();
+    await vi.advanceTimersByTimeAsync(600_000);
+
+    expect(service.connectToWhatsapp).not.toHaveBeenCalled();
+    expect(service.waitingToReconnect).toBe(false);
+  });
+
+  it('never retries a failed connect of a number removed in the meantime', async () => {
+    const service = withRealConnect(
+      fakeService({ creds: pairedCreds, wuid: ownJid }),
+      vi.fn(async () => {
+        throw new AuthStateReadError('creds', new Error('connection terminated'));
+      }),
+    );
+
+    await expect(service.connectToWhatsapp()).rejects.toBeDefined();
+    service.stopReconnecting();
+    await vi.advanceTimersByTimeAsync(600_000);
+
+    expect(service.createClient).toHaveBeenCalledTimes(1);
+  });
+
+  const failingConnect = () =>
+    withRealConnect(
+      fakeService({ creds: pairedCreds, wuid: ownJid }),
+      vi.fn(async () => {
+        throw new AuthStateReadError('creds', new Error('Connection terminated unexpectedly'));
+      }),
+    );
+
+  it('does not retry a failed connect of a number whose instance no longer exists', async () => {
+    const service = failingConnect();
+    service.prismaRepository.instance.findUnique.mockResolvedValue(null);
+
+    await expect(service.connectToWhatsapp()).rejects.toBeDefined();
+    await vi.advanceTimersByTimeAsync(600_000);
+
+    expect(service.createClient).toHaveBeenCalledTimes(1);
+    expect(service.waitingToReconnect).toBe(false);
+  });
+
+  it('still retries when it cannot tell whether the instance exists', async () => {
+    const service = failingConnect();
+    service.prismaRepository.instance.findUnique.mockRejectedValue(new Error('Connection terminated'));
+
+    await expect(service.connectToWhatsapp()).rejects.toBeDefined();
+    await vi.advanceTimersByTimeAsync(3_000);
+
+    expect(service.createClient).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps reading connecting when a restart fails while a retry is scheduled', async () => {
+    const service = fakeService({ creds: pairedCreds, wuid: ownJid });
+    service.connectToWhatsapp.mockImplementation(async () => {
+      service.stateConnection = { state: 'connecting', statusReason: 200 };
+      service.reconnectWaiting = true;
+      throw new Error('stored credentials could not be read');
+    });
+
+    await expect(service.restartConnection()).rejects.toBeDefined();
+
+    expect(service.connectionStatus.state).toBe('connecting');
+  });
+
+  it('reads close when a restart fails with no retry scheduled', async () => {
+    const service = fakeService({ creds: pairedCreds, wuid: ownJid });
+    service.connectToWhatsapp.mockRejectedValue(new Error('boom'));
+
+    await expect(service.restartConnection()).rejects.toBeDefined();
+
+    expect(service.connectionStatus.state).toBe('close');
   });
 });
